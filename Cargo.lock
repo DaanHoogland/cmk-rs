@@ -234,6 +234,7 @@ dependencies = [
 [[package]]
 name = "cloudstack-rs"
 version = "0.1.0"
+source = "git+https://github.com/DaanHoogland/cloudstack-rs#0469e2450fa854a3d13bb24e7c6b1496ca20386b"
 dependencies = [
  "base64 0.22.1",
  "chrono",

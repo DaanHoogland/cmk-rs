@@ -1,7 +1,7 @@
 # cmk-rs
 
 A Rust port of [CloudMonkey](https://github.com/apache/cloudstack-cloudmonkey) (`cmk`), the
-Apache CloudStack command line interface. It is built on [`cloudstack-rs`](../cloudstack-rs),
+Apache CloudStack command line interface. It is built on [`cloudstack-rs`](https://github.com/DaanHoogland/cloudstack-rs),
 which handles signing, sessions, async jobs and API metadata. This crate holds only the CLI.
 
 ```sh
