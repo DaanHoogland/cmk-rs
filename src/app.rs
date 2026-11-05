@@ -1,0 +1,576 @@
+//! The commands (`set`, `sync`, `help`, ...) and running APIs.
+
+use std::future::Future;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use cloudstack_rs::{ApiCatalog, ApiInfo, Client, Discovery, Error, HttpMethod, ParamProblem, ParamValue, Validation};
+use serde_json::Value;
+
+use crate::args::{self, is_upload_api};
+use crate::config::{Config, OUTPUT_FORMATS, SIGNATURE_ALGORITHMS};
+use crate::output;
+use crate::ui::{self, Spinner};
+
+/// Built-in commands and their help, in the order `cmk -h` lists them.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("api", "Runs a provided API"),
+    ("exit", "Exits"),
+    ("help", "Help"),
+    ("set", "Configures options for cmk"),
+    ("switch", "Switches profile"),
+    ("sync", "Discovers and updates APIs"),
+    ("version", "Version info"),
+];
+
+/// `set` options and the values offered for them (empty: anything goes).
+pub fn set_options() -> Vec<(&'static str, Vec<&'static str>)> {
+    let bools = || vec!["true", "false"];
+    vec![
+        ("apikey", vec![]),
+        ("asyncblock", bools()),
+        ("autocomplete", bools()),
+        ("debug", bools()),
+        ("domain", vec![]),
+        ("output", OUTPUT_FORMATS.to_vec()),
+        ("password", vec![]),
+        ("postrequest", bools()),
+        ("profile", vec![]),
+        ("prompt", vec!["🐵", "🐱", "random"]),
+        ("secretkey", vec![]),
+        ("signaturealgorithm", SIGNATURE_ALGORITHMS.to_vec()),
+        ("timeout", vec!["600", "1800", "3600"]),
+        ("url", vec![]),
+        ("username", vec![]),
+        ("verifycert", bools()),
+    ]
+}
+
+pub fn print_usage() {
+    let mut commands = String::new();
+    for (name, help) in COMMANDS {
+        commands.push_str(&format!("  {name:<8}  {help}\n"));
+    }
+    print!(
+        "usage: cmk [flags] [commands|apis] [-h]
+
+CloudMonkey (cmk) 🐵 is a command line interface for Apache CloudStack.
+
+Allowed flags:
+  -h        Show this help message or API doc when specified after an API
+  -v        Print version
+  -o        API response output format: json, text, table, column, csv (env: CMK_OUTPUT)
+  -p        Server profile (env: CMK_PROFILE)
+  -d        Enable debug mode (env: CMK_DEBUG)
+  -c        Different config file path (env: CMK_CONFIG)
+  -u        CloudStack's API endpoint URL (env: CMK_URL)
+  -s        CloudStack user's secret key (env: CMK_SECRET_KEY)
+  -k        CloudStack user's API key (env: CMK_API_KEY)
+
+CLI flags take precedence over their environment variables.
+
+Default commands:
+{commands}
+"
+    );
+}
+
+/// What the shell should do after a command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Exit,
+}
+
+pub struct App {
+    pub config: Config,
+    /// Running the interactive shell (enables spinners, prompts and Ctrl-C handling).
+    pub shell: bool,
+    catalog: Option<Arc<ApiCatalog>>,
+    client: Option<Client>,
+}
+
+impl App {
+    pub fn new(config: Config, shell: bool) -> Self {
+        let mut app = App {
+            config,
+            shell,
+            catalog: None,
+            client: None,
+        };
+        app.load_catalog();
+        app
+    }
+
+    /// Reads the active profile's API cache, if there is one.
+    fn load_catalog(&mut self) {
+        let path = self.config.cache_file();
+        self.client = None;
+        self.catalog = match std::fs::read_to_string(&path) {
+            Ok(json) => match ApiCatalog::from_list_apis_json(&json) {
+                Ok(c) if !c.is_empty() => Some(Arc::new(c)),
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!(
+                        "Ignoring unreadable API cache {}: {e}. Please run 'sync'.",
+                        path.display()
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        tracing::debug!(path = %path.display(), apis = self.catalog.as_ref().map(|c| c.len()), "API cache");
+    }
+
+    pub fn catalog(&self) -> Option<Arc<ApiCatalog>> {
+        self.catalog.clone()
+    }
+
+    pub fn prompt(&self) -> String {
+        let fips = self.config.profile().signaturealgorithm == "HmacSHA512";
+        ui::prompt(&self.config.core.profile, fips, &self.config.core.prompt)
+    }
+
+    /// The API client for the active profile, built on first use.
+    pub fn client(&mut self) -> Result<Client> {
+        if let Some(c) = &self.client {
+            return Ok(c.clone());
+        }
+        let client = self.build_client(self.catalog.as_deref().cloned())?;
+        self.client = Some(client.clone());
+        Ok(client)
+    }
+
+    fn build_client(&self, catalog: Option<ApiCatalog>) -> Result<Client> {
+        let p = self.config.profile();
+        let core = &self.config.core;
+        let mut b = Client::builder(&p.url);
+        if !p.apikey.is_empty() && !p.secretkey.is_empty() {
+            b = b.api_key(&p.apikey, &p.secretkey);
+        } else if !p.username.is_empty() && !p.password.is_empty() {
+            b = b.password(
+                &p.username,
+                &p.password,
+                Some(p.domain.clone()).filter(|d| !d.is_empty()),
+            );
+        } else {
+            bail!("please provide either apikey/secretkey or username/password to make an API call");
+        }
+        let timeout = Duration::from_secs(core.timeout.max(1));
+        b = b
+            .signature_algorithm(p.signature_algorithm())
+            .http_method(if core.postrequest {
+                HttpMethod::Post
+            } else {
+                HttpMethod::Auto
+            })
+            .timeout(timeout)
+            .async_timeout(timeout)
+            .accept_invalid_certs(!core.verifycert)
+            .user_agent(format!("cmk-rs/{}", ui::VERSION))
+            // Names are resolved and parameters checked here, against the profile's cache.
+            .discovery(Discovery::Disabled)
+            .validation(Validation::Off);
+        if ui::interactive() {
+            b = b.two_factor_provider(|| async {
+                tokio::task::spawn_blocking(|| ui::ask("Enter 2FA code: "))
+                    .await
+                    .map_err(|e| cloudstack_rs::Error::Config(e.to_string()))?
+                    .map_err(cloudstack_rs::Error::Io)
+            });
+        }
+        if let Some(c) = catalog {
+            b = b.catalog(c);
+        }
+        Ok(b.build()?)
+    }
+
+    /// Runs `f`; in the shell, Ctrl-C abandons it.
+    async fn interruptible<T>(&self, f: impl Future<Output = T>) -> Result<T> {
+        if !self.shell {
+            return Ok(f.await);
+        }
+        tokio::select! {
+            r = f => Ok(r),
+            _ = tokio::signal::ctrl_c() => bail!("interrupted"),
+        }
+    }
+
+    // ---- dispatch ------------------------------------------------------------------------------
+
+    /// Runs one shell line.
+    pub async fn exec_line(&mut self, line: &str) -> Result<Flow> {
+        tracing::debug!(line, "exec");
+        let words = shlex::split(line).context("invalid quoting")?;
+        if !cfg!(windows) && words.iter().any(|w| w == "|") {
+            self.exec_piped(line)?;
+            return Ok(Flow::Continue);
+        }
+        self.exec(&words).await
+    }
+
+    /// `list zones | jq ...`: hand the whole line to bash, with cmk itself on the left.
+    fn exec_piped(&self, line: &str) -> Result<()> {
+        let exe = std::env::current_exe()?.display().to_string();
+        let mut argv: Vec<String> = vec![exe];
+        argv.extend(std::env::args().skip(1));
+        argv.extend(["-p".to_owned(), self.config.core.profile.clone()]);
+        let head = shlex::try_join(argv.iter().map(String::as_str))?;
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("{head} {line}"))
+            .status()
+            .context("failed to run bash")?;
+        if !status.success() {
+            bail!("pipeline exited with {status}");
+        }
+        Ok(())
+    }
+
+    /// Runs a command or an API given as words.
+    pub async fn exec(&mut self, words: &[String]) -> Result<Flow> {
+        let Some(first) = words.first() else {
+            return Ok(Flow::Continue);
+        };
+        let rest = &words[1..];
+        match first.as_str() {
+            "exit" | "quit" => return Ok(Flow::Exit),
+            "help" => self.help(rest).await?,
+            "set" => self.set(rest)?,
+            "switch" => self.switch(rest)?,
+            "version" => println!("{} {}", ui::name(), ui::VERSION),
+            // `sync` with arguments is an API (e.g. `sync storagepool`).
+            "sync" if rest.is_empty() => {
+                let n = self.sync().await?;
+                println!("Discovered {n} APIs");
+            }
+            "api" => self.run_api(rest).await?,
+            _ => self.run_api(words).await?,
+        }
+        Ok(Flow::Continue)
+    }
+
+    // ---- APIs ----------------------------------------------------------------------------------
+
+    /// Fetches the API list (`listApis`) and stores it as the profile's cache.
+    pub async fn sync(&mut self) -> Result<usize> {
+        // A client without the old catalog, which might not know this account's listApis.
+        let client = self.build_client(None)?;
+        let resp = {
+            let _spinner = Spinner::start(self.shell, "discovering APIs, please wait...");
+            self.interruptible(client.request("listApis").send()).await??
+        };
+        let catalog = ApiCatalog::from_list_apis(resp.value())?;
+        if catalog.is_empty() {
+            bail!("empty API list received, sync failed. Existing API cache is kept.");
+        }
+        self.config.write_cache(&serde_json::to_vec(resp.value())?)?;
+        let n = catalog.len();
+        self.catalog = Some(Arc::new(catalog));
+        self.client = None;
+        Ok(n)
+    }
+
+    /// The catalog, discovering it when the profile has no cache yet.
+    async fn ensure_catalog(&mut self) -> Result<Arc<ApiCatalog>> {
+        if let Some(c) = &self.catalog {
+            return Ok(c.clone());
+        }
+        eprintln!(
+            "No API cache for profile '{}' yet, discovering APIs...",
+            self.config.core.profile
+        );
+        let n = self
+            .sync()
+            .await
+            .context("API discovery failed; check the profile and run 'sync'")?;
+        eprintln!("Discovered {n} APIs");
+        Ok(self.catalog.clone().expect("sync sets the catalog"))
+    }
+
+    /// Finds the API named by the first one or two words; returns it and the remaining words.
+    fn find_api<'a>(catalog: &ApiCatalog, words: &'a [String]) -> Result<(ApiInfo, &'a [String])> {
+        if let Some(api) = catalog.get(&words[0]) {
+            return Ok((api.clone(), &words[1..]));
+        }
+        if words.len() > 1 {
+            if let Some(api) = catalog.get(&format!("{}{}", words[0], words[1])) {
+                return Ok((api.clone(), &words[2..]));
+            }
+            return Err(catalog.resolve(&words[..2].join(" ")).unwrap_err().into());
+        }
+        Err(catalog.resolve(&words[0]).unwrap_err().into())
+    }
+
+    async fn run_api(&mut self, words: &[String]) -> Result<()> {
+        if words.is_empty() {
+            bail!("please provide an API to execute");
+        }
+        let catalog = self.ensure_catalog().await?;
+        let (api, rest) = Self::find_api(&catalog, words)?;
+        if rest.iter().any(|w| w == "-h") {
+            print_api_help(&api);
+            return Ok(());
+        }
+        let upload = is_upload_api(&api.name);
+        let parsed = args::parse(rest, upload)?;
+        for word in &parsed.ignored {
+            eprintln!("Ignoring `{word}`: arguments are name=value");
+        }
+
+        let problems = api.validate(&parsed.params);
+        let missing: Vec<&str> = problems
+            .iter()
+            .filter_map(|p| match p {
+                ParamProblem::Missing { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !missing.is_empty() {
+            bail!("missing required parameters: {}", missing.join(", "));
+        }
+        for p in &problems {
+            eprintln!("Warning: {p}");
+        }
+
+        let client = self.client()?;
+        tracing::debug!(api = %api.name, params = %redacted(&parsed.params), "request");
+        let wait = self.config.core.asyncblock;
+        let mut request = client.request(&api.name).params(parsed.params);
+        if api.is_async && !wait {
+            request = request.no_wait();
+        }
+        let result = {
+            let _spinner = Spinner::start(self.shell && api.is_async && wait, "polling for async API result");
+            self.interruptible(request.send()).await?
+        };
+
+        let format = self.config.output().to_owned();
+        let mut stdout = io::stdout().lock();
+        match result {
+            Ok(resp) => {
+                let value = resp.into_value();
+                tracing::debug!(response = %value, "response");
+                let Value::Object(map) = value else {
+                    writeln!(stdout, "{value}")?;
+                    return Ok(());
+                };
+                if !map.is_empty() {
+                    output::print(&mut stdout, &format, &map, &parsed.filter, &parsed.exclude)?;
+                }
+                drop(stdout);
+                if upload {
+                    self.upload(&map, parsed.files).await?;
+                }
+                Ok(())
+            }
+            Err(Error::JobFailed { job_id, error, result }) => {
+                if let Value::Object(map) = &result {
+                    output::print(&mut stdout, &format, map, &[], &[])?;
+                }
+                bail!("async API failed for job {job_id}: {error}")
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn upload(
+        &self,
+        response: &serde_json::Map<String, Value>,
+        files: Option<Vec<std::path::PathBuf>>,
+    ) -> Result<()> {
+        let files = match files {
+            Some(f) => f,
+            None if self.shell => {
+                let answer = tokio::task::spawn_blocking(|| {
+                    ui::ask("Enter path of the file(s) to upload (comma-separated), leave empty to skip: ")
+                })
+                .await??;
+                if answer.is_empty() {
+                    return Ok(());
+                }
+                args::file_list(&answer)?
+            }
+            None => return Ok(()),
+        };
+        self.interruptible(crate::upload::upload_files(
+            response,
+            &files,
+            self.config.core.verifycert,
+        ))
+        .await?
+    }
+
+    // ---- built-in commands ---------------------------------------------------------------------
+
+    async fn help(&mut self, words: &[String]) -> Result<()> {
+        if words.is_empty() || words[0] == "-h" {
+            print_usage();
+            return Ok(());
+        }
+        let catalog = self.ensure_catalog().await?;
+        let (api, _) = Self::find_api(&catalog, words)?;
+        print_api_help(&api);
+        Ok(())
+    }
+
+    fn set(&mut self, words: &[String]) -> Result<()> {
+        let options = set_options();
+        if words.is_empty() {
+            let names: Vec<&str> = options.iter().map(|(n, _)| *n).collect();
+            println!("Please provide one of the sub-commands: {}", names.join(", "));
+            return Ok(());
+        }
+        if words.last().is_some_and(|w| w == "-h") {
+            println!("Usage: set <subcommand> <option>. Press tab-tab to see available subcommands and options.");
+            return Ok(());
+        }
+        let key = if words[0] == "display" {
+            "output"
+        } else {
+            words[0].as_str()
+        };
+        let value = words[1..].join(" ").trim().to_owned();
+        let Some((_, valid)) = options.iter().find(|(n, _)| *n == key) else {
+            bail!("invalid option provided: {key}");
+        };
+        if !valid.is_empty() && !matches!(key, "timeout" | "signaturealgorithm") && !valid.contains(&value.as_str()) {
+            bail!("Invalid value set for {key}. Supported values: {}", valid.join(", "));
+        }
+        if key == "debug" {
+            ui::set_debug(value == "true" || value == "on");
+            return Ok(());
+        }
+        self.config.set(key, &value)?;
+        self.client = None;
+        if key == "profile" {
+            self.load_catalog();
+            if self.shell {
+                self.print_profile();
+            }
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, words: &[String]) -> Result<()> {
+        if words.is_empty() {
+            println!("Please provide one of the sub-commands: profile");
+            return Ok(());
+        }
+        if words.last().is_some_and(|w| w == "-h") {
+            println!("Usage: switch <subcommand> <option>. Press tab-tab to see available subcommands and options.");
+            return Ok(());
+        }
+        if words[0] != "profile" {
+            bail!("Invalid value for switch. Supported values: profile");
+        }
+        let name = words[1..].join(" ").trim().to_owned();
+        self.config.load_profile(&name)?;
+        self.load_catalog();
+        if self.shell {
+            self.print_profile();
+        }
+        Ok(())
+    }
+
+    fn print_profile(&self) {
+        let p = self.config.profile();
+        println!("Loaded server profile: {}", self.config.core.profile);
+        println!("Url:         {}", p.url);
+        println!("Username:    {}", p.username);
+        println!("Domain:      {}", p.domain);
+        println!("API Key:     {}", p.apikey);
+        println!("Total APIs:  {}", self.catalog.as_ref().map_or(0, |c| c.len()));
+        println!();
+    }
+}
+
+pub fn print_api_help(api: &ApiInfo) {
+    println!("{}: {}", ui::paint("34", &api.name), api.description);
+    if api.is_async {
+        println!("This API is {}.", ui::paint("35", "asynchronous"));
+    }
+    let required: Vec<&str> = api.required_params().map(|p| p.name.as_str()).collect();
+    if !required.is_empty() {
+        println!("Required params: {}", required.join(", "));
+    }
+    if api.params.is_empty() {
+        return;
+    }
+    println!("{:<24} {:<8} Description", "API Params", "Type");
+    println!("{:<24} {:<8} ===========", "==========", "====");
+    let mut params: Vec<_> = api.params.iter().collect();
+    params.sort_by(|a, b| a.name.cmp(&b.name));
+    for p in params {
+        let lines = wrap(&p.description, 60);
+        println!(
+            "{} {} {}",
+            ui::paint("36", &format!("{:<24}", p.name)),
+            ui::paint("32", &format!("{:<8}", p.kind.as_str())),
+            lines.first().map_or("", String::as_str)
+        );
+        for line in lines.iter().skip(1) {
+            println!("{:34}{line}", "");
+        }
+    }
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().unwrap();
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(word.to_owned());
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    lines
+}
+
+/// Parameters for debug output, with secrets masked.
+fn redacted(params: &cloudstack_rs::Params) -> String {
+    const SENSITIVE: &[&str] = &["password", "secret", "privatekey", "userdata", "certificate", "key"];
+    params
+        .iter()
+        .map(|(k, v)| {
+            let lk = k.to_ascii_lowercase();
+            let shown = if SENSITIVE.iter().any(|s| lk.contains(s)) {
+                "***".to_owned()
+            } else {
+                match v {
+                    ParamValue::Value(s) => s.clone(),
+                    ParamValue::List(l) => l.join(","),
+                    ParamValue::Map(m) => format!("{m:?}"),
+                }
+            };
+            format!("{k}={shown}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_on_words() {
+        assert_eq!(wrap("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
+        assert_eq!(wrap("", 7), vec![""]);
+    }
+
+    #[test]
+    fn redacts_secrets() {
+        let p = cloudstack_rs::Params::new()
+            .with("name", "x")
+            .with("password", "hunter2");
+        assert_eq!(redacted(&p), "name=x password=***");
+    }
+}

@@ -1,0 +1,84 @@
+# cmk-rs
+
+A Rust port of [CloudMonkey](https://github.com/apache/cloudstack-cloudmonkey) (`cmk`), the
+Apache CloudStack command line interface. It is built on [`cloudstack-rs`](../cloudstack-rs),
+which handles signing, sessions, async jobs and API metadata. This crate holds only the CLI.
+
+```sh
+cargo build --release          # binary: target/release/cmk
+cmk list zones                  # run one API and exit
+cmk                             # interactive shell with tab completion
+```
+
+## Compatible with Go CloudMonkey
+
+- **Same files.** It reads and writes `~/.cmk/config` (go-ini format: core options at the top,
+  one `[section]` per profile). It also uses `~/.cmk/profiles/<profile>.cache` (the raw
+  `listApis` response) and `~/.cmk/history`. Go `cmk` and this one can share a config and the
+  API caches in both directions.
+- **Same flags and environment variables:** `-o -p -d -c -u -k -s -v -h`, and `CMK_OUTPUT`,
+  `CMK_PROFILE`, `CMK_DEBUG`, `CMK_CONFIG`, `CMK_URL`, `CMK_API_KEY`, `CMK_SECRET_KEY`. Flags
+  win over the environment.
+- **Same commands:** `sync`, `set <option> <value>`, `switch profile <name>`, `help [api]`,
+  `version`, `exit`, plus any API as `listZones` or `list zones`, and `<api> -h` for its
+  documentation.
+- **Same API arguments:** `name=value`, `name=@file` (value read from the file), map
+  parameters as `details[0].cpuNumber=2`, and the pseudo-parameters `filter=a,b`,
+  `exclude=a,b` and `filepath=` (uploads for `getUploadParamsForIso/Template/Volume`).
+- **Same output formats:** `json` (default), `text`, `table`, `column`, `csv`.
+- **Same shell:** profile prompt (`-fips` with HmacSHA512), completion of verbs, nouns,
+  parameters, booleans and filter keys. Parameter values are completed live from the matching
+  list API (`zoneid=<tab>` calls `listZones`), using Go cmk's heuristics plus the `related`
+  metadata from `listApis`. A line containing `|` is handed to bash, and Ctrl-C abandons a
+  running call.
+- **Same authentication:** API key and secret, or username, password and domain (session
+  login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`.
+  `postrequest`, `verifycert`, `timeout` and `asyncblock` behave as in Go cmk.
+
+## Deliberate differences
+
+- **No bundled API list.** Go cmk falls back to an embedded 5.5 MB `apis.json` when a
+  profile has no cache. This port runs `sync` automatically the first time an API is called.
+  `set`, `switch` and the like work without a server.
+- **Parameters are checked against the cache before sending.** Missing required parameters
+  stop the call. Unknown names (with "did you mean"), malformed booleans and numbers, and
+  over-long strings produce warnings, and the call still goes out. A mistyped API name gets
+  suggestions.
+- **Errors go to stderr, and every failure exits 1.** That includes missing parameters, which
+  Go cmk prints to stdout with exit 0. stdout carries only API output, so
+  `cmk ... | jq` stays clean.
+- **Command-line overrides are never saved.** In Go cmk, `-u`, `-k`, `-s` and `-o` can end up
+  in the config file when a later `set` saves it. Here they apply to the current run only.
+- **Text, table, column and CSV output is deterministic.** Keys are sorted, where Go iterates
+  maps in random order. Nested values are printed as compact JSON. Tables are not wrapped.
+- **Signing and transport come from cloudstack-rs.** Java-compatible URL encoding (values
+  containing `~` sign correctly), 10-minute signature expiry instead of 15, and automatic
+  re-login on an expired session. Async jobs are polled with backoff, bounded by `timeout`.
+- **With `signaturealgorithm = auto`, the detected algorithm is not written back** to the
+  config file. It is detected again in each new process, which costs at most one extra
+  request.
+- **`-d` debug output** goes to stderr through `tracing`, with secrets in parameters masked.
+  `set debug true` turns it on in the shell.
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `src/main.rs` | flags, environment, one-shot run vs. shell loop |
+| `src/app.rs` | commands, API execution, help |
+| `src/config.rs` | `~/.cmk/config` (go-ini compatible reader/writer), profiles, caches |
+| `src/args.rs` | `name=value` parsing, pseudo-parameters |
+| `src/output.rs` | output formats, `filter`/`exclude` |
+| `src/completer.rs` | tab completion, list-API lookup heuristics |
+| `src/upload.rs` | multipart upload after `getUploadParamsFor*` |
+| `src/ui.rs` | spinner, prompt, colours, logging |
+
+## Tests
+
+`cargo test` runs unit tests and end-to-end tests (`tests/cli.rs`). The end-to-end tests start
+the `cmk` binary against a mock management server, with `HOME` pointed at a temporary
+directory.
+
+## License
+
+Apache-2.0

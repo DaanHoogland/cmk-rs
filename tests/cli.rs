@@ -1,0 +1,322 @@
+//! End-to-end tests: the `cmk` binary against a mock management server, with `HOME` pointing at
+//! a temporary directory so `~/.cmk` is isolated.
+
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::{Value, json};
+use wiremock::matchers::{body_string_contains, method};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct Env {
+    home: tempfile::TempDir,
+    server: MockServer,
+}
+
+impl Env {
+    async fn new() -> Self {
+        let server = MockServer::start().await;
+        let home = tempfile::tempdir().unwrap();
+        let cmk = home.path().join(".cmk");
+        std::fs::create_dir_all(&cmk).unwrap();
+        std::fs::write(
+            cmk.join("config"),
+            format!(
+                "prompt = 🐱\nasyncblock = true\ntimeout = 30\noutput = json\nverifycert = true\nprofile = test\n\
+                 autocomplete = true\npostrequest = true\n\n[test]\nurl = {}/client/api\nusername =\npassword =\n\
+                 domain = /\napikey = KEY\nsecretkey = SECRET\nsignaturealgorithm = HmacSHA1\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        Env { home, server }
+    }
+
+    fn cache(&self) -> std::path::PathBuf {
+        self.home.path().join(".cmk/profiles/test.cache")
+    }
+
+    fn write_cache(&self) {
+        std::fs::create_dir_all(self.cache().parent().unwrap()).unwrap();
+        std::fs::write(self.cache(), list_apis()["listapisresponse"].to_string()).unwrap();
+    }
+
+    async fn on(&self, command: &str, body: Value) {
+        Mock::given(method("POST"))
+            .and(body_string_contains(format!("command={command}&")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn requests_for(&self, command: &str) -> usize {
+        let needle = format!("command={command}&");
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains(&needle))
+            .count()
+    }
+
+    async fn cmk(&self, args: &[&str]) -> Output {
+        let home = self.home.path().to_owned();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tokio::task::spawn_blocking(move || run(&home, &args)).await.unwrap()
+    }
+}
+
+fn run(home: &Path, args: &[String]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_cmk"))
+        .args(args)
+        .env("HOME", home)
+        .env_remove("CMK_PROFILE")
+        .env_remove("CMK_OUTPUT")
+        .env_remove("CMK_CONFIG")
+        .env_remove("CMK_URL")
+        .env_remove("CMK_API_KEY")
+        .env_remove("CMK_SECRET_KEY")
+        .env_remove("CMK_DEBUG")
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn list_apis() -> Value {
+    json!({"listapisresponse": {"count": 3, "api": [
+        {"name": "listZones", "isasync": false, "description": "Lists zones", "related": "",
+         "params": [
+            {"name": "id", "type": "uuid", "required": false, "description": "the ID of the zone"},
+            {"name": "available", "type": "boolean", "required": false, "description": "available only"}
+         ],
+         "response": [{"name": "id", "description": "zone id"}, {"name": "name", "description": "zone name"}]},
+        {"name": "deployVirtualMachine", "isasync": true, "description": "Creates and deploys a VM",
+         "params": [
+            {"name": "zoneid", "type": "uuid", "required": true, "description": "zone", "related": "listZones"},
+            {"name": "templateid", "type": "uuid", "required": true, "description": "template"},
+            {"name": "details", "type": "map", "required": false, "description": "details"}
+         ], "response": []},
+        {"name": "queryAsyncJobResult", "isasync": false, "description": "job",
+         "params": [{"name": "jobid", "type": "uuid", "required": true, "description": "job"}], "response": []}
+    ]}})
+}
+
+fn zones() -> Value {
+    json!({"listzonesresponse": {"count": 2, "zone": [
+        {"id": "z1", "name": "Zone A", "allocationstate": "Enabled"},
+        {"id": "z2", "name": "Zone B", "allocationstate": "Disabled"}
+    ]}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_writes_a_go_compatible_cache() {
+    let env = Env::new().await;
+    env.on("listApis", list_apis()).await;
+    let out = env.cmk(&["sync"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Discovered 3 APIs\n");
+    let cache: Value = serde_json::from_str(&std::fs::read_to_string(env.cache()).unwrap()).unwrap();
+    assert_eq!(cache["count"], 3);
+    assert_eq!(cache["api"][0]["name"], "listZones");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovers_on_first_use_then_uses_the_cache() {
+    let env = Env::new().await;
+    env.on("listApis", list_apis()).await;
+    env.on("listZones", zones()).await;
+
+    let out = env.cmk(&["list", "zones", "available=true"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let body: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body, zones()["listzonesresponse"]);
+    assert!(stderr(&out).contains("Discovered 3 APIs"));
+
+    let out = env.cmk(&["listZones"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.requests_for("listApis").await, 1);
+    assert_eq!(env.requests_for("listZones").await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn output_formats_and_filters() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", zones()).await;
+
+    let out = env.cmk(&["-o", "csv", "list", "zones", "filter=name,id"]).await;
+    assert_eq!(stdout(&out), "name,id\nZone A,z1\nZone B,z2\n");
+
+    let out = env
+        .cmk(&["-o", "column", "list", "zones", "filter=id,allocationstate"])
+        .await;
+    assert_eq!(stdout(&out), "ID   ALLOCATIONSTATE\nz1   Enabled\nz2   Disabled\n");
+
+    let out = env.cmk(&["list", "zones", "exclude=allocationstate,name"]).await;
+    let body: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["zone"], json!([{"id": "z1"}, {"id": "z2"}]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn async_apis_are_waited_for() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on(
+        "deployVirtualMachine",
+        json!({"deployvirtualmachineresponse": {"jobid": "j1", "id": "vm1"}}),
+    )
+    .await;
+    env.on(
+        "queryAsyncJobResult",
+        json!({"queryasyncjobresultresponse": {"jobid": "j1", "jobstatus": 1, "jobresultcode": 0,
+               "jobresult": {"virtualmachine": {"id": "vm1", "state": "Running"}}}}),
+    )
+    .await;
+
+    let out = env
+        .cmk(&[
+            "deploy",
+            "virtualmachine",
+            "zoneid=z1",
+            "templateid=t1",
+            "details[0].cpuNumber=2",
+        ])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let body: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body, json!({"virtualmachine": {"id": "vm1", "state": "Running"}}));
+
+    let sent = env.server.received_requests().await.unwrap();
+    let deploy = sent
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .find(|b| b.contains("command=deployVirtualMachine"))
+        .unwrap();
+    assert!(deploy.contains("details%5B0%5D.cpuNumber=2"), "{deploy}");
+    assert!(deploy.contains("signature="));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_jobs_and_api_errors_exit_non_zero() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on(
+        "deployVirtualMachine",
+        json!({"deployvirtualmachineresponse": {"jobid": "j2"}}),
+    )
+    .await;
+    env.on(
+        "queryAsyncJobResult",
+        json!({"queryasyncjobresultresponse": {"jobid": "j2", "jobstatus": 2, "jobresultcode": 530,
+               "jobresult": {"errorcode": 530, "errortext": "Insufficient capacity"}}}),
+    )
+    .await;
+    let out = env
+        .cmk(&["deploy", "virtualmachine", "zoneid=z1", "templateid=t1"])
+        .await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("async API failed for job j2: Insufficient capacity"),
+        "{}",
+        stderr(&out)
+    );
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("command=listZones&"))
+        .respond_with(ResponseTemplate::new(431).set_body_json(
+            json!({"listzonesresponse": {"errorcode": 431, "cserrorcode": 4350, "errortext": "Unable to execute API"}}),
+        ))
+        .mount(&env.server)
+        .await;
+    let out = env.cmk(&["list", "zones"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Unable to execute API"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_parameters_before_sending() {
+    let env = Env::new().await;
+    env.write_cache();
+    let out = env.cmk(&["deploy", "virtualmachine", "zoneid=z1"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("missing required parameters: templateid"));
+
+    let out = env.cmk(&["list", "zone"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("did you mean listZones"), "{}", stderr(&out));
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_works_offline() {
+    let env = Env::new().await;
+    env.write_cache();
+    let out = env.cmk(&["deploy", "virtualmachine", "-h"]).await;
+    let text = stdout(&out);
+    assert!(text.starts_with("deployVirtualMachine: Creates and deploys a VM\nThis API is asynchronous.\n"));
+    assert!(text.contains("Required params: zoneid, templateid"));
+    let out = env.cmk(&["help", "listZones"]).await;
+    assert!(stdout(&out).contains("available"));
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_persists_and_overrides_do_not() {
+    let env = Env::new().await;
+    let out = env.cmk(&["set", "output", "table"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env
+        .cmk(&["-u", "http://elsewhere:8080/client/api", "set", "timeout", "60"])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = std::fs::read_to_string(env.home.path().join(".cmk/config")).unwrap();
+    assert!(config.contains("output = table"), "{config}");
+    assert!(config.contains("timeout = 60"), "{config}");
+    assert!(!config.contains("elsewhere"), "{config}");
+
+    let out = env.cmk(&["set", "output", "yaml"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Supported values"));
+
+    let out = env.cmk(&["set", "profile", "other"]).await;
+    assert!(out.status.success());
+    let config = std::fs::read_to_string(env.home.path().join(".cmk/config")).unwrap();
+    assert!(
+        config.contains("[other]") && config.contains("profile = other"),
+        "{config}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_variables_select_profile_and_output() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", zones()).await;
+    let out = tokio::task::spawn_blocking({
+        let home = env.home.path().to_owned();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_cmk"))
+                .args(["list", "zones", "filter=id"])
+                .env("HOME", &home)
+                .env("CMK_OUTPUT", "csv")
+                .env("CMK_PROFILE", "test")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stdout(&out), "id\nz1\nz2\n", "{}", stderr(&out));
+
+    let out = env.cmk(&["-p", "nope", "list", "zones"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("unable to load profile 'nope'"));
+}
