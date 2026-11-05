@@ -1,0 +1,14 @@
+cmk-rs
+Copyright 2026 Daan Hoogland
+
+This product is a Rust port of Apache CloudStack CloudMonkey
+(https://github.com/apache/cloudstack-cloudmonkey), and its behaviour, command
+set, configuration format and tab-completion heuristics are derived from it.
+
+Apache CloudStack CloudMonkey
+Copyright (c) 2014 The Apache Software Foundation
+Licensed under the Apache License, Version 2.0.
+
+Apache, Apache CloudStack, CloudStack and CloudMonkey are trademarks of The
+Apache Software Foundation. This project is not an Apache Software Foundation
+project and is not endorsed by it.
