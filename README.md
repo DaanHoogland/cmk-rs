@@ -30,7 +30,8 @@ cmk                             # interactive shell with tab completion
   parameters, booleans and filter keys. Parameter values are completed live from the matching
   list API (`zoneid=<tab>` calls `listZones`), using Go cmk's heuristics plus the `related`
   metadata from `listApis`. A line containing `|` is handed to bash, and Ctrl-C abandons a
-  running call.
+  running call. `!<command>` or `shell <command>` runs a local command with `$SHELL -c`
+  (`sh -c` if unset, `cmd /C` on Windows), e.g. `!ls -lR /etc/cloudstack/extensions/`.
 - **Same authentication:** API key and secret, or username, password and domain (session
   login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`.
   `postrequest`, `verifycert`, `timeout` and `asyncblock` behave as in Go cmk.

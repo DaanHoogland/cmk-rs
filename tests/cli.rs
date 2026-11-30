@@ -320,3 +320,24 @@ async fn environment_variables_select_profile_and_output() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("unable to load profile 'nope'"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_runs_local_commands() {
+    let env = Env::new().await;
+    let out = env.cmk(&["shell", "echo cmk-shell-test"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "cmk-shell-test\n");
+
+    let out = env.cmk(&["shell", "exit 3"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("shell command exited"), "{}", stderr(&out));
+
+    let out = env.cmk(&["shell"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("please provide a shell command"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.server.received_requests().await.unwrap().len(), 0);
+}
