@@ -20,6 +20,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("exit", "Exits"),
     ("help", "Help"),
     ("set", "Configures options for cmk"),
+    ("shell", "Runs a local shell command (or prefix with '!')"),
     ("switch", "Switches profile"),
     ("sync", "Discovers and updates APIs"),
     ("version", "Version info"),
@@ -204,6 +205,15 @@ impl App {
     /// Runs one shell line.
     pub async fn exec_line(&mut self, line: &str) -> Result<Flow> {
         tracing::debug!(line, "exec");
+        // `!cmd` and `shell cmd` hand the raw rest of the line to the system shell, so quoting,
+        // globs, pipes and redirections work as they would there.
+        if let Some(command) = shell_command(line) {
+            // A bare `!` does nothing; a bare `shell` asks for a command.
+            if !(command.is_empty() && line.trim() == "!") {
+                self.run_shell(command).await?;
+            }
+            return Ok(Flow::Continue);
+        }
         let words = shlex::split(line).context("invalid quoting")?;
         if !cfg!(windows) && words.iter().any(|w| w == "|") {
             self.exec_piped(line)?;
@@ -242,6 +252,7 @@ impl App {
             "set" => self.set(rest)?,
             "switch" => self.switch(rest)?,
             "version" => println!("{} {}", ui::name(), ui::VERSION),
+            "shell" => self.run_shell(&rest.join(" ")).await?,
             // `sync` with arguments is an API (e.g. `sync storagepool`).
             "sync" if rest.is_empty() => {
                 let n = self.sync().await?;
@@ -417,6 +428,43 @@ impl App {
         Ok(())
     }
 
+    /// Runs `command` with the user's shell (`$SHELL -c`, else `sh -c`; `cmd /C` on Windows),
+    /// on the terminal cmk itself uses.
+    async fn run_shell(&self, command: &str) -> Result<()> {
+        let command = command.trim();
+        if command.is_empty() {
+            bail!("please provide a shell command to execute");
+        }
+        if command == "-h" {
+            println!("Usage: shell <command> or !<command>");
+            return Ok(());
+        }
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C");
+            c
+        } else {
+            let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+            let mut c = std::process::Command::new(shell.as_deref().unwrap_or("sh"));
+            c.arg("-c");
+            c
+        };
+        let mut child = cmd.arg(command).spawn().context("failed to start the shell")?;
+        let wait = tokio::task::spawn_blocking(move || child.wait());
+        tokio::pin!(wait);
+        let status = loop {
+            tokio::select! {
+                r = &mut wait => break r??,
+                // Ctrl-C is the command's to handle; in the shell, cmk keeps running and waits.
+                _ = tokio::signal::ctrl_c(), if self.shell => {}
+            }
+        };
+        if !status.success() {
+            bail!("shell command exited with {status}");
+        }
+        Ok(())
+    }
+
     fn set(&mut self, words: &[String]) -> Result<()> {
         let options = set_options();
         if words.is_empty() {
@@ -518,6 +566,16 @@ pub fn print_api_help(api: &ApiInfo) {
     }
 }
 
+/// The command of a `!cmd` or `shell cmd` line, as typed.
+fn shell_command(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('!') {
+        return Some(rest.trim());
+    }
+    let rest = line.strip_prefix("shell")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
@@ -564,6 +622,17 @@ mod tests {
     fn wraps_on_words() {
         assert_eq!(wrap("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
         assert_eq!(wrap("", 7), vec![""]);
+    }
+
+    #[test]
+    fn recognises_shell_lines() {
+        assert_eq!(shell_command("!ls -lR /etc"), Some("ls -lR /etc"));
+        assert_eq!(shell_command("  ! echo 'a b' | wc -l "), Some("echo 'a b' | wc -l"));
+        assert_eq!(shell_command("shell ls  *.rs"), Some("ls  *.rs"));
+        assert_eq!(shell_command("shell"), Some(""));
+        assert_eq!(shell_command("!"), Some(""));
+        assert_eq!(shell_command("shellfish"), None);
+        assert_eq!(shell_command("list zones"), None);
     }
 
     #[test]

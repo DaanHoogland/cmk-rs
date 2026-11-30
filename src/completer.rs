@@ -82,7 +82,10 @@ impl Completer for CmkHelper {
                     .unwrap_or_default();
                 matching(values, current, "")
             }
-            ["help" | "api" | "exit" | "version" | "sync" | "set" | "switch", ..] => Vec::new(),
+            [
+                "help" | "api" | "exit" | "version" | "sync" | "set" | "switch" | "shell",
+                ..,
+            ] => Vec::new(),
             [verb] => match &catalog {
                 Some(c) => {
                     let nouns: Vec<String> = c.with_verb(verb).map(ApiInfo::noun).collect();
