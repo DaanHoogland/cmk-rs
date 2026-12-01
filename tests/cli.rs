@@ -41,6 +41,59 @@ impl Env {
         std::fs::write(self.cache(), list_apis()["listapisresponse"].to_string()).unwrap();
     }
 
+    /// Adds profile `other` (same server, its own keys and a password) with an API cache.
+    fn add_other_profile(&self) {
+        let config = self.home.path().join(".cmk/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[other]\nurl = {}/client/api\nusername = admin\npassword = password\ndomain = /\n\
+             apikey = OTHERKEY\nsecretkey = OTHERSECRET\nsignaturealgorithm = HmacSHA1\n",
+            self.server.uri()
+        ));
+        std::fs::write(&config, text).unwrap();
+        std::fs::write(
+            self.home.path().join(".cmk/profiles/other.cache"),
+            list_apis()["listapisresponse"].to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The `apiKey` of each request received so far, in order.
+    async fn api_keys(&self) -> Vec<String> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let body = String::from_utf8_lossy(&r.body).into_owned();
+                body.split('&')
+                    .find_map(|kv| kv.strip_prefix("apiKey=").map(str::to_owned))
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Runs the interactive shell with `input` on stdin.
+    async fn shell(&self, args: &[&str], input: &str) -> Output {
+        let home = self.home.path().to_owned();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let input = input.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut child = command(&home, &args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
     async fn on(&self, command: &str, body: Value) {
         Mock::given(method("POST"))
             .and(body_string_contains(format!("command={command}&")))
@@ -68,7 +121,12 @@ impl Env {
 }
 
 fn run(home: &Path, args: &[String]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_cmk"))
+    command(home, args).output().unwrap()
+}
+
+fn command(home: &Path, args: &[String]) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cmk"));
+    command
         .args(args)
         .env("HOME", home)
         .env_remove("CMK_PROFILE")
@@ -77,9 +135,8 @@ fn run(home: &Path, args: &[String]) -> Output {
         .env_remove("CMK_URL")
         .env_remove("CMK_API_KEY")
         .env_remove("CMK_SECRET_KEY")
-        .env_remove("CMK_DEBUG")
-        .output()
-        .unwrap()
+        .env_remove("CMK_DEBUG");
+    command
 }
 
 fn stdout(o: &Output) -> String {
@@ -340,4 +397,78 @@ async fn shell_runs_local_commands() {
         stderr(&out)
     );
     assert_eq!(env.server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_line_keys_apply_on_top_of_the_profile() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    env.on("listZones", zones()).await;
+
+    // -p is applied first, whatever the order on the command line.
+    let out = env
+        .cmk(&["-k", "CLIKEY", "-s", "CLISECRET", "-p", "other", "list", "zones"])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env
+        .cmk(&[
+            "-p",
+            "other",
+            "-u",
+            &format!("{}/client/api", env.server.uri()),
+            "list",
+            "zones",
+        ])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.api_keys().await, ["CLIKEY", "OTHERKEY"]);
+    let config = std::fs::read_to_string(env.home.path().join(".cmk/config")).unwrap();
+    assert!(!config.contains("CLI"), "{config}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn half_a_key_pair_never_falls_back_to_the_profile() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    env.on("listZones", zones()).await;
+    // `other` has a stored secret key and a password; neither may complete `-k` or `-s`.
+    for flag in ["-k", "-s"] {
+        let out = env.cmk(&["-p", "other", flag, "CLIHALF", "list", "zones"]).await;
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("both apikey and secretkey must be provided"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_drops_command_line_keys_on_profile_switch() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    env.on("listZones", zones()).await;
+    let mut input = "list zones\n".to_owned();
+    if cfg!(unix) {
+        // A pipeline runs another cmk, which must see the session as it is now.
+        input.push_str("list zones | cat\n");
+    }
+    input.push_str("switch profile other\nlist zones\n");
+    if cfg!(unix) {
+        input.push_str("list zones | cat\n");
+    }
+    input.push_str("exit\n");
+    let out = env.shell(&["-k", "CLIKEY", "-s", "CLISECRET"], &input).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("Error"), "{}", stdout(&out));
+    let expected: &[&str] = if cfg!(unix) {
+        &["CLIKEY", "CLIKEY", "OTHERKEY", "OTHERKEY"]
+    } else {
+        &["CLIKEY", "OTHERKEY"]
+    };
+    assert_eq!(env.api_keys().await, expected);
 }

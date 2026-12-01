@@ -101,12 +101,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         config.overrides.output = Some(output);
     }
-    config.overrides.url = cli.url.filter(|u| !u.is_empty());
-    config.overrides.apikey = cli.api_key.filter(|k| !k.is_empty());
-    config.overrides.secretkey = cli.secret_key.filter(|s| !s.is_empty());
+    // The profile first: `-u`, `-k` and `-s` apply on top of it.
     if let Some(profile) = cli.profile.filter(|p| !p.is_empty()) {
         config.load_profile(&profile)?;
     }
+    config.overrides.url = cli.url.filter(|u| !u.is_empty());
+    config.overrides.apikey = cli.api_key.filter(|k| !k.is_empty());
+    config.overrides.secretkey = cli.secret_key.filter(|s| !s.is_empty());
     tracing::debug!(args = ?std::env::args().collect::<Vec<_>>(), "command line");
 
     let runtime = tokio::runtime::Runtime::new()?;

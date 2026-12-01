@@ -115,6 +115,21 @@ pub struct Overrides {
     pub output: Option<String>,
 }
 
+impl Overrides {
+    /// `-k` or `-s` (or `CMK_API_KEY`/`CMK_SECRET_KEY`) was given: authenticate with exactly
+    /// those keys, never with credentials stored in the profile.
+    pub fn credentials_supplied(&self) -> bool {
+        self.apikey.is_some() || self.secretkey.is_some()
+    }
+
+    /// Drops `-u`, `-k` and `-s`, when another profile or other credentials are chosen.
+    fn clear_connection(&mut self) {
+        self.url = None;
+        self.apikey = None;
+        self.secretkey = None;
+    }
+}
+
 pub struct Config {
     pub dir: PathBuf,
     pub file: PathBuf,
@@ -201,17 +216,18 @@ impl Config {
         self.reload()
     }
 
-    /// The profile in effect: the stored one with `-u`/`-k`/`-s` applied.
+    /// The profile in effect: the stored one with `-u`/`-k`/`-s` applied. Supplied keys replace
+    /// all stored credentials, so a missing half is not filled in from the profile.
     pub fn profile(&self) -> Profile {
         let mut p = self.stored_profile.clone();
         if let Some(url) = &self.overrides.url {
             p.url = url.clone();
         }
-        if let Some(k) = &self.overrides.apikey {
-            p.apikey = k.clone();
-        }
-        if let Some(s) = &self.overrides.secretkey {
-            p.secretkey = s.clone();
+        if self.overrides.credentials_supplied() {
+            p.apikey = self.overrides.apikey.clone().unwrap_or_default();
+            p.secretkey = self.overrides.secretkey.clone().unwrap_or_default();
+            p.username.clear();
+            p.password.clear();
         }
         p
     }
@@ -224,7 +240,8 @@ impl Config {
         &self.profiles
     }
 
-    /// Makes an existing profile active for this session (`-p`, `switch profile`).
+    /// Makes an existing profile active for this session (`-p`, `switch profile`), dropping any
+    /// `-u`/`-k`/`-s`: they were meant for the profile in use when they were given.
     pub fn load_profile(&mut self, name: &str) -> Result<()> {
         let ini = self.read_ini()?;
         let section = ini
@@ -233,6 +250,7 @@ impl Config {
             .with_context(|| format!("unable to load profile '{name}': section does not exist"))?;
         self.stored_profile = Profile::from_section(section);
         self.core.profile = name.to_owned();
+        self.overrides.clear_connection();
         Ok(())
     }
 
@@ -277,12 +295,15 @@ impl Config {
             }
             _ => bail!("invalid option provided: {key}"),
         }
-        if matches!(key, "url") {
-            self.overrides.url = None;
-        }
-        if matches!(key, "apikey" | "secretkey") {
-            self.overrides.apikey = None;
-            self.overrides.secretkey = None;
+        match key {
+            "profile" => self.overrides.clear_connection(),
+            "url" => self.overrides.url = None,
+            // Credentials set in the shell replace keys from the command line.
+            "apikey" | "secretkey" | "username" | "password" => {
+                self.overrides.apikey = None;
+                self.overrides.secretkey = None;
+            }
+            _ => {}
         }
         self.save()
     }
