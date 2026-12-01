@@ -149,6 +149,9 @@ impl App {
         let p = self.config.profile();
         let core = &self.config.core;
         let mut b = Client::builder(&p.url);
+        if self.config.overrides.credentials_supplied() && (p.apikey.is_empty() || p.secretkey.is_empty()) {
+            bail!("both apikey and secretkey must be provided when authenticating with keys");
+        }
         if !p.apikey.is_empty() && !p.secretkey.is_empty() {
             b = b.api_key(&p.apikey, &p.secretkey);
         } else if !p.username.is_empty() && !p.password.is_empty() {
@@ -223,17 +226,33 @@ impl App {
     }
 
     /// `list zones | jq ...`: hand the whole line to bash, with cmk itself on the left.
+    /// The session's profile and overrides go along as they are now, not as they were given at
+    /// start-up: `-u`/`-k`/`-s`/`-o` through the environment (keeping keys off the command
+    /// line), so ones dropped since (by `switch profile`, `set apikey`, ...) stay dropped.
     fn exec_piped(&self, line: &str) -> Result<()> {
         let exe = std::env::current_exe()?.display().to_string();
         let mut argv: Vec<String> = vec![exe];
-        argv.extend(std::env::args().skip(1));
+        argv.extend(without_session_flags(std::env::args().skip(1)));
         argv.extend(["-p".to_owned(), self.config.core.profile.clone()]);
         let head = shlex::try_join(argv.iter().map(String::as_str))?;
-        let status = std::process::Command::new("bash")
+        let mut command = std::process::Command::new("bash");
+        command
             .arg("-c")
             .arg(format!("{head} {line}"))
-            .status()
-            .context("failed to run bash")?;
+            .env_remove("CMK_PROFILE");
+        let o = &self.config.overrides;
+        for (var, value) in [
+            ("CMK_URL", &o.url),
+            ("CMK_API_KEY", &o.apikey),
+            ("CMK_SECRET_KEY", &o.secretkey),
+            ("CMK_OUTPUT", &o.output),
+        ] {
+            match value {
+                Some(v) => command.env(var, v),
+                None => command.env_remove(var),
+            };
+        }
+        let status = command.status().context("failed to run bash")?;
         if !status.success() {
             bail!("pipeline exited with {status}");
         }
@@ -566,6 +585,27 @@ pub fn print_api_help(api: &ApiInfo) {
     }
 }
 
+/// Command-line arguments without `-p`, `-u`, `-k`, `-s` and `-o` (in any of their spellings)
+/// and their values.
+fn without_session_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    const SHORT: &[&str] = &["-p", "-u", "-k", "-s", "-o"];
+    const LONG: &[&str] = &["--profile", "--url", "--apikey", "--secretkey", "--output"];
+    let mut out = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if SHORT.contains(&arg.as_str()) || LONG.contains(&arg.as_str()) {
+            args.next();
+        } else if !(SHORT.iter().any(|f| arg.starts_with(f))
+            || LONG
+                .iter()
+                .any(|f| arg.strip_prefix(f).is_some_and(|rest| rest.starts_with('='))))
+        {
+            out.push(arg);
+        }
+    }
+    out
+}
+
 /// The command of a `!cmd` or `shell cmd` line, as typed.
 fn shell_command(line: &str) -> Option<&str> {
     let line = line.trim();
@@ -633,6 +673,27 @@ mod tests {
         assert_eq!(shell_command("!"), Some(""));
         assert_eq!(shell_command("shellfish"), None);
         assert_eq!(shell_command("list zones"), None);
+    }
+
+    #[test]
+    fn piped_commands_get_no_session_flags() {
+        let args = [
+            "-d",
+            "-k",
+            "KEY",
+            "-sSECRET",
+            "--url=http://x",
+            "--output",
+            "csv",
+            "-p",
+            "prod",
+            "-c",
+            "/tmp/cfg",
+        ];
+        assert_eq!(
+            without_session_flags(args.iter().map(|a| a.to_string())),
+            vec!["-d", "-c", "/tmp/cfg"]
+        );
     }
 
     #[test]

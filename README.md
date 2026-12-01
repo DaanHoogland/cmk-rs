@@ -50,6 +50,11 @@ cmk                             # interactive shell with tab completion
   `cmk ... | jq` stays clean.
 - **Command-line overrides are never saved.** In Go cmk, `-u`, `-k`, `-s` and `-o` can end up
   in the config file when a later `set` saves it. Here they apply to the current run only.
+- **Keys from the command line replace all stored credentials.** As in Go cmk since
+  apache/cloudstack-cloudmonkey#232: `-u`, `-k` and `-s` (or their environment variables)
+  apply on top of `-p`, and with `-k` or `-s` the profile's keys, username and password are not
+  used at all; giving only one of the two keys is an error. In the shell, `switch profile`,
+  `set profile` and setting `url` or credentials drop them, including for `|` pipelines.
 - **Text, table, column and CSV output is deterministic.** Keys are sorted, where Go iterates
   maps in random order. Nested values are printed as compact JSON. Tables are not wrapped.
 - **Signing and transport come from cloudstack-rs.** Java-compatible URL encoding (values
