@@ -65,15 +65,15 @@ fn split_keys(value: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn read_at_file(value: &str) -> String {
-    if let Some(path) = value.strip_prefix('@') {
-        if std::path::Path::new(path).is_file() {
-            match std::fs::read_to_string(path) {
-                Ok(content) => {
-                    tracing::debug!(path, "parameter value read from file");
-                    return content;
-                }
-                Err(e) => tracing::warn!(path, error = %e, "could not read file; sending the value as given"),
+    if let Some(path) = value.strip_prefix('@')
+        && std::path::Path::new(path).is_file()
+    {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                tracing::debug!(path, "parameter value read from file");
+                return content;
             }
+            Err(e) => tracing::warn!(path, error = %e, "could not read file; sending the value as given"),
         }
     }
     value.to_owned()

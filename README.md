@@ -83,7 +83,7 @@ GitHub Actions runs two workflows:
 
 - **Build** (`.github/workflows/build.yml`, every push to `main` and every pull request):
   `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux and macOS, with
-  both stable Rust and the minimum supported version (1.85).
+  both stable Rust and the minimum supported version (1.95).
 - **Simulator CI** (`.github/workflows/simulator.yml`, pull requests or a manual run): builds
   the latest Apache CloudStack release with the simulator, deploys two advanced zones with
   Marvin, and runs `cmk` against it: sync, listing with filters and output formats, create
