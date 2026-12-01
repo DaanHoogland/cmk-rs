@@ -80,6 +80,17 @@ cmk                             # interactive shell with tab completion
 the `cmk` binary against a mock management server, with `HOME` pointed at a temporary
 directory.
 
+GitHub Actions runs two workflows:
+
+- **Build** (`.github/workflows/build.yml`, every push to `main` and every pull request):
+  `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux and macOS, with
+  both stable Rust and the minimum supported version (1.95).
+- **Simulator CI** (`.github/workflows/simulator.yml`, pull requests or a manual run): builds
+  the latest Apache CloudStack release with the simulator, deploys two advanced zones with
+  Marvin, and runs `cmk` against it: sync, listing with filters and output formats, create
+  and async APIs, API keys from flags and environment variables, and switching profiles.
+  A manual run can pick another CloudStack tag or branch.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

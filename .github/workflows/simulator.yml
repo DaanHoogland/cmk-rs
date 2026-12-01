@@ -1,0 +1,360 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Integration tests against a real CloudStack management server running the simulator,
+# following Go CloudMonkey's "Simulator CI" workflow.
+name: Simulator CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cloudstack-ref:
+        description: CloudStack tag or branch to test against (default latest release)
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      CARGO_TERM_COLOR: always
+      CMK_BIN: ${{ github.workspace }}/target/release/cmk
+      CLOUDSTACK_SIM_API: http://127.0.0.1:8096/client/api
+      CLOUDSTACK_UI_API: http://127.0.0.1:8080/client/api
+      MAVEN_OPTS: -Xmx4096m -XX:MaxMetaspaceSize=800m -Djava.security.egd=file:/dev/urandom --add-opens=java.base/java.lang=ALL-UNNAMED --add-exports=java.base/sun.security.x509=ALL-UNNAMED --add-opens=java.base/jdk.internal.reflect=ALL-UNNAMED
+
+    steps:
+      - name: Check out cmk-rs
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build cmk
+        run: |
+          cargo build --release --locked
+          "${CMK_BIN}" -v
+
+      - name: Pick CloudStack version
+        id: csrel
+        env:
+          REF: ${{ inputs.cloudstack-ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$REF" ]; then
+            REF=$(gh api repos/apache/cloudstack/releases/latest --jq .tag_name)
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "CloudStack ref: $REF"
+
+      - name: Clone CloudStack
+        run: |
+          git clone --depth=1 --branch "${{ steps.csrel.outputs.ref }}" https://github.com/apache/cloudstack.git
+
+      - name: Set up JDK 17 + Maven cache
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+          cache-dependency-path: cloudstack/pom.xml
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install OS deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            mysql-server uuid-runtime genisoimage netcat-openbsd ipmitool \
+            build-essential libgcrypt20 libgpg-error-dev libgpg-error0 \
+            libopenipmi0 libssl-dev libffi-dev jq curl
+
+      - name: Install Python deps
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --user urllib3 lxml paramiko nose texttable ipmisim pyopenssl pycryptodome mock flask netaddr pylint pycodestyle six astroid pynose mysql-connector-python
+
+      - name: Set up MySQL
+        run: |
+          sudo systemctl start mysql
+          sudo mysql -uroot -proot -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY ''; FLUSH PRIVILEGES;"
+          sudo systemctl restart mysql
+          sudo mysql -uroot -e "SELECT VERSION();"
+
+      - name: Build CloudStack (simulator)
+        working-directory: cloudstack
+        run: |
+          mvn -B -P developer,systemvm -Dsimulator clean install -DskipTests=true -T"$(nproc)"
+
+      - name: Deploy simulator DB + marvin
+        working-directory: cloudstack
+        run: |
+          mvn -q -Pdeveloper -pl developer -Ddeploydb
+          mvn -q -Pdeveloper -pl developer -Ddeploydb-simulator
+          python3 -m pip install --user --upgrade tools/marvin/dist/[mM]arvin-*.tar.gz
+
+      - name: Start management server
+        id: start_ms
+        working-directory: cloudstack
+        run: |
+          set -euo pipefail
+          LOG=/tmp/jetty-log.txt
+          mvn -Dsimulator -Dorg.eclipse.jetty.annotations.maxWait=120 -pl :cloud-client-ui jetty:run > "$LOG" 2>&1 &
+          JETTY_PID=$!
+          echo "Waiting for the simulator API on 8096..."
+          for _ in $(seq 1 90); do
+            if nc -z 127.0.0.1 8096; then
+              echo "Simulator API is up."
+              exit 0
+            fi
+            if ! kill -0 "$JETTY_PID" 2>/dev/null; then
+              echo "Jetty exited early."
+              tail -n 200 "$LOG" || true
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "Timed out waiting for the management server."
+          tail -n 200 "$LOG" || true
+          exit 1
+
+      - name: Deploy advanced zones via Marvin
+        working-directory: cloudstack
+        run: |
+          python3 tools/marvin/marvin/deployDataCenter.py -i setup/dev/advdualzone.cfg
+
+      - name: Configure cmk profile
+        run: |
+          "${CMK_BIN}" set profile simulator
+          "${CMK_BIN}" set url "${CLOUDSTACK_UI_API}"
+          "${CMK_BIN}" set username admin
+          "${CMK_BIN}" set password password
+          "${CMK_BIN}" set output json
+
+      - name: Sync
+        run: |
+          OUT=$("${CMK_BIN}" sync)
+          echo "$OUT"
+          echo "$OUT" | grep -E '^Discovered [0-9]+ APIs$'
+          test -s ~/.cmk/profiles/simulator.cache
+
+      - name: API discovery parity (curl vs cmk)
+        run: |
+          CURL_COUNT=$(curl -s "${CLOUDSTACK_SIM_API}?command=listApis&response=json" | jq '.listapisresponse.count')
+          CMK_COUNT=$("${CMK_BIN}" listApis | jq '.count')
+          echo "curl: $CURL_COUNT, cmk: $CMK_COUNT"
+          [ "$CMK_COUNT" -ge 1 ]
+          [ "$CMK_COUNT" -eq "$CURL_COUNT" ]
+
+      - name: List API
+        run: |
+          OUT=$("${CMK_BIN}" -o table listZones)
+          echo "$OUT"
+          test -n "$OUT"
+          OUT=$("${CMK_BIN}" list zones)
+          echo "$OUT"
+          ZONE_ID=$(echo "$OUT" | jq -r '.zone[0].id')
+          test -n "$ZONE_ID" -a "$ZONE_ID" != null
+          echo "ZONE_ID=$ZONE_ID" >> "$GITHUB_ENV"
+
+      - name: Output formats
+        run: |
+          for fmt in json text table column csv; do
+            echo "== $fmt"
+            OUT=$("${CMK_BIN}" -o "$fmt" listZones filter=id,name)
+            echo "$OUT"
+            echo "$OUT" | grep -q "${ZONE_ID}"
+          done
+          "${CMK_BIN}" -o csv listZones filter=id,name | head -1 | grep -E '^"?id"?,"?name"?$'
+
+      - name: List API with filter
+        run: |
+          "${CMK_BIN}" listZones filter=id,name | jq -e '
+            .zone and (.zone|length>=1)
+            and (all(.zone[]; has("id") and has("name") and ((keys - ["id","name"])|length==0)))
+          '
+
+      - name: List API with exclude
+        run: |
+          "${CMK_BIN}" listZones exclude=id,name | jq -e '
+            .zone and (.zone|length>=1)
+            and (all(.zone[]; (has("id") or has("name"))|not))
+          '
+
+      - name: Pipe in the shell
+        run: |
+          OUT=$(printf 'listZones filter=id | jq -r ".zone[0].id"\nexit\n' | "${CMK_BIN}")
+          echo "$OUT"
+          echo "$OUT" | grep -q "${ZONE_ID}"
+
+      - name: Create API
+        run: |
+          OUT=$("${CMK_BIN}" createUser account=admin email=testuser@example.com firstname=Test lastname=User password=password username=test)
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.user // {}) as $p
+            | ($p|has("id") and has("email"))
+            and ((($p|keys) - ["id","email"])|length>0)
+          '
+
+      - name: Create API with filter
+        run: |
+          OUT=$("${CMK_BIN}" createUser account=admin email=testuser@example.com firstname=Test lastname=User password=password username=test-filter filter=id,email)
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.user // {}) as $p
+            | ($p|has("id") and has("email"))
+            and ((($p|keys) - ["id","email"])|length==0)
+          '
+
+      - name: Create API with exclude
+        run: |
+          OUT=$("${CMK_BIN}" createUser account=admin email=testuser@example.com firstname=Test lastname=User password=password username=test-exclude exclude=id,email)
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.user // {}) as $p
+            | ($p|type=="object" and length>0)
+            and ((($p|has("id")) or ($p|has("email")))|not)
+          '
+
+      - name: Missing parameters fail before sending
+        run: |
+          if "${CMK_BIN}" createUser account=admin 2>err.txt; then
+            echo "expected failure"; exit 1
+          fi
+          cat err.txt
+          grep -q "missing required parameters" err.txt
+
+      - name: API errors exit non-zero
+        run: |
+          if "${CMK_BIN}" deleteUser id=00000000-0000-0000-0000-000000000000 2>err.txt; then
+            echo "expected failure"; exit 1
+          fi
+          cat err.txt
+
+      - name: Template and service offering for async tests
+        run: |
+          TID=$("${CMK_BIN}" listTemplates listall=true templatefilter=executable | jq -r '.template[0].id')
+          SOID=$("${CMK_BIN}" listServiceOfferings | jq -r '.serviceoffering[0].id')
+          test -n "$TID" -a "$TID" != null -a -n "$SOID" -a "$SOID" != null
+          echo "TEMPLATE_ID=$TID" >> "$GITHUB_ENV"
+          echo "SERVICE_OFFERING_ID=$SOID" >> "$GITHUB_ENV"
+
+      - name: Async API
+        run: |
+          OUT=$("${CMK_BIN}" deployVirtualMachine zoneid="${ZONE_ID}" templateid="${TEMPLATE_ID}" serviceofferingid="${SERVICE_OFFERING_ID}")
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.virtualmachine // {}) as $p
+            | ($p|has("id") and has("name"))
+            and ((($p|keys) - ["id","name"])|length>0)
+          '
+
+      - name: Async API with filter
+        run: |
+          OUT=$("${CMK_BIN}" deploy virtualmachine zoneid="${ZONE_ID}" templateid="${TEMPLATE_ID}" serviceofferingid="${SERVICE_OFFERING_ID}" filter=id,name)
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.virtualmachine // {}) as $p
+            | ($p|has("id") and has("name"))
+            and ((($p|keys) - ["id","name"])|length==0)
+          '
+
+      - name: Async API with exclude
+        run: |
+          OUT=$("${CMK_BIN}" deployVirtualMachine zoneid="${ZONE_ID}" templateid="${TEMPLATE_ID}" serviceofferingid="${SERVICE_OFFERING_ID}" exclude=id,name)
+          echo "$OUT"
+          echo "$OUT" | jq -e '
+            (.virtualmachine // {}) as $p
+            | ($p|type=="object" and length>0)
+            and ((($p|has("id")) or ($p|has("name")))|not)
+          '
+
+      - name: Async API without blocking
+        run: |
+          "${CMK_BIN}" set asyncblock false
+          OUT=$("${CMK_BIN}" deployVirtualMachine zoneid="${ZONE_ID}" templateid="${TEMPLATE_ID}" serviceofferingid="${SERVICE_OFFERING_ID}")
+          "${CMK_BIN}" set asyncblock true
+          echo "$OUT"
+          JOB_ID=$(echo "$OUT" | jq -r '.jobid')
+          test -n "$JOB_ID" -a "$JOB_ID" != null
+          for _ in $(seq 1 30); do
+            STATUS=$("${CMK_BIN}" queryAsyncJobResult jobid="${JOB_ID}" | jq -r '.jobstatus')
+            [ "$STATUS" = 1 ] && exit 0
+            [ "$STATUS" = 2 ] && { echo "job failed"; exit 1; }
+            sleep 2
+          done
+          echo "job did not finish"; exit 1
+
+      - name: API keys instead of a password
+        run: |
+          ADMIN_ID=$("${CMK_BIN}" listUsers username=admin account=admin | jq -r '.user[0].id')
+          KEYS=$("${CMK_BIN}" registerUserKeys id="$ADMIN_ID")
+          API_KEY=$(echo "$KEYS" | jq -r '.userkeys.apikey')
+          SECRET_KEY=$(echo "$KEYS" | jq -r '.userkeys.secretkey')
+          test -n "$API_KEY" -a "$API_KEY" != null
+          # Flags: never saved to the config.
+          "${CMK_BIN}" -u "${CLOUDSTACK_UI_API}" -k "$API_KEY" -s "$SECRET_KEY" listZones | jq -e '.zone|length>=1'
+          # Environment variables, with both signature algorithms.
+          for alg in HmacSHA1 auto; do
+            "${CMK_BIN}" set profile keys-$alg
+            "${CMK_BIN}" set url "${CLOUDSTACK_UI_API}"
+            "${CMK_BIN}" set signaturealgorithm $alg
+            CMK_API_KEY="$API_KEY" CMK_SECRET_KEY="$SECRET_KEY" "${CMK_BIN}" listZones | jq -e '.zone|length>=1'
+          done
+          "${CMK_BIN}" set profile simulator
+          if grep -q "$SECRET_KEY" ~/.cmk/config; then
+            echo "secret key from the environment was saved to the config"; exit 1
+          fi
+
+      - name: Change profile (user) and compare API surface
+        run: |
+          ADMIN_COUNT=$("${CMK_BIN}" listApis | jq '.count')
+          "${CMK_BIN}" createAccount username=user password=p@ssw0rd accounttype=0 domainid=1 firstname=Test lastname=User email=testuser@example.com
+          "${CMK_BIN}" set profile user
+          "${CMK_BIN}" set url "${CLOUDSTACK_UI_API}"
+          "${CMK_BIN}" set username user
+          "${CMK_BIN}" set password p@ssw0rd
+          "${CMK_BIN}" sync
+          USER_COUNT=$("${CMK_BIN}" listApis | jq '.count // 0')
+          echo "admin=${ADMIN_COUNT} user=${USER_COUNT}"
+          [ "$USER_COUNT" -ge 1 ]
+          [ "$USER_COUNT" -lt "$ADMIN_COUNT" ]
+          # Profiles keep their own caches.
+          "${CMK_BIN}" -p simulator listApis | jq -e ".count == ${ADMIN_COUNT}"
+
+      - name: Management server log
+        if: ${{ failure() && steps.start_ms.outcome != 'skipped' }}
+        run: tail -n 500 /tmp/jetty-log.txt || true
+
+      - name: Stop management server
+        if: ${{ always() && steps.start_ms.outcome == 'success' }}
+        working-directory: cloudstack
+        run: mvn -Dsimulator -pl client jetty:stop 2>&1 || true

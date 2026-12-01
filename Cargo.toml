@@ -2,7 +2,7 @@
 name = "cmk-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "CloudMonkey (cmk), the Apache CloudStack command line interface, in Rust"
 license = "Apache-2.0"
 repository = "https://github.com/DaanHoogland/cmk-rs"
