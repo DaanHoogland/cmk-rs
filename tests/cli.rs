@@ -74,6 +74,20 @@ impl Env {
             .collect()
     }
 
+    /// Runs `cmk` with extra environment variables.
+    async fn cmk_env(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
+        let home = self.home.path().to_owned();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        tokio::task::spawn_blocking(move || command(&home, &args).envs(vars).output().unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.home.path().join(".cmk/config")).unwrap()
+    }
+
     /// Runs the interactive shell with `input` on stdin.
     async fn shell(&self, args: &[&str], input: &str) -> Output {
         let home = self.home.path().to_owned();
@@ -471,4 +485,85 @@ async fn shell_drops_command_line_keys_on_profile_switch() {
         &["CLIKEY", "OTHERKEY"]
     };
     assert_eq!(env.api_keys().await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_keys_behave_like_flags() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    env.on("listZones", zones()).await;
+    let keys = [("CMK_API_KEY", "ENVKEY"), ("CMK_SECRET_KEY", "ENVSECRET")];
+
+    let out = env
+        .cmk_env(&["list", "zones"], &[&keys[..], &[("CMK_PROFILE", "other")]].concat())
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Flags win over the environment.
+    let out = env
+        .cmk_env(&["-k", "CLIKEY", "-s", "CLISECRET", "list", "zones"], &keys)
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.api_keys().await, ["ENVKEY", "CLIKEY"]);
+
+    for half in [&keys[..1], &keys[1..]] {
+        let out = env.cmk_env(&["-p", "other", "list", "zones"], half).await;
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("both apikey and secretkey must be provided"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(env.api_keys().await.len(), 2);
+    assert!(!env.config().contains("ENV"), "{}", env.config());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_settings_drop_command_line_credentials() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    env.on("listZones", zones()).await;
+    let url = format!("{}/client/api", env.server.uri());
+
+    // `set url` drops `-u` (pointing nowhere here) but keeps the keys; setting a credential
+    // drops the keys, so the profile's own (KEY) are used; nothing from the command line is saved.
+    let input = format!("set url {url}\nlist zones\nset username admin\nlist zones\nexit\n");
+    let out = env
+        .shell(
+            &["-u", "http://127.0.0.1:9/client/api", "-k", "CLIKEY", "-s", "CLISECRET"],
+            &input,
+        )
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("Error"), "{}", stdout(&out));
+    assert_eq!(env.api_keys().await, ["CLIKEY", "KEY"]);
+    assert!(!env.config().contains("CLI"), "{}", env.config());
+
+    // `set profile` drops them too.
+    let out = env
+        .shell(
+            &["-k", "CLIKEY", "-s", "CLISECRET"],
+            "set profile other\nlist zones\nexit\n",
+        )
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.api_keys().await, ["CLIKEY", "KEY", "OTHERKEY"]);
+    assert!(!env.config().contains("CLI"), "{}", env.config());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_follow_the_output_setting() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", zones()).await;
+    let input = "list zones filter=id | cat\nset output column\nlist zones filter=id | cat\nexit\n";
+    let out = env.shell(&["-o", "csv"], input).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    // csv from `-o`, then column (upper-case header) once `set output` replaced it.
+    assert_eq!(text.matches("id\nz1\nz2\n").count(), 1, "{text}");
+    assert_eq!(text.matches("ID\nz1\nz2\n").count(), 1, "{text}");
 }
