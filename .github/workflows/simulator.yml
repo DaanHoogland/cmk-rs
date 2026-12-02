@@ -320,6 +320,9 @@ jobs:
           API_KEY=$(echo "$KEYS" | jq -r '.userkeys.apikey')
           SECRET_KEY=$(echo "$KEYS" | jq -r '.userkeys.secretkey')
           test -n "$API_KEY" -a "$API_KEY" != null
+          echo "::add-mask::$SECRET_KEY"
+          echo "ADMIN_API_KEY=$API_KEY" >> "$GITHUB_ENV"
+          echo "ADMIN_SECRET_KEY=$SECRET_KEY" >> "$GITHUB_ENV"
           # Flags: never saved to the config.
           "${CMK_BIN}" -u "${CLOUDSTACK_UI_API}" -k "$API_KEY" -s "$SECRET_KEY" listZones | jq -e '.zone|length>=1'
           # Environment variables, with both signature algorithms.
@@ -349,6 +352,37 @@ jobs:
           [ "$USER_COUNT" -lt "$ADMIN_COUNT" ]
           # Profiles keep their own caches.
           "${CMK_BIN}" -p simulator listApis | jq -e ".count == ${ADMIN_COUNT}"
+
+      - name: Command-line keys replace a profile's password
+        run: |
+          # `user` logs in with a password; the admin's keys must replace that login, so
+          # listApis (answered by the server, not the cache) shows the admin's APIs.
+          ADMIN_COUNT=$("${CMK_BIN}" -p simulator listApis | jq '.count')
+          CLI_COUNT=$("${CMK_BIN}" -p user -k "$ADMIN_API_KEY" -s "$ADMIN_SECRET_KEY" listApis | jq '.count')
+          ENV_COUNT=$(CMK_PROFILE=user CMK_API_KEY="$ADMIN_API_KEY" CMK_SECRET_KEY="$ADMIN_SECRET_KEY" "${CMK_BIN}" listApis | jq '.count')
+          echo "admin=${ADMIN_COUNT} flags=${CLI_COUNT} env=${ENV_COUNT}"
+          [ "$CLI_COUNT" -eq "$ADMIN_COUNT" ]
+          [ "$ENV_COUNT" -eq "$ADMIN_COUNT" ]
+          if grep -q "$ADMIN_SECRET_KEY" ~/.cmk/config; then
+            echo "secret key from the command line was saved to the config"; exit 1
+          fi
+
+      - name: Half a key pair is an error
+        run: |
+          # Before, these fell back to the `user` profile's password and succeeded.
+          expect_error() {
+            if "$@" "${CMK_BIN}" -p user listZones > out.txt 2> err.txt; then
+              cat out.txt; echo "expected failure for: $*"; exit 1
+            fi
+            cat err.txt
+            grep -q "both apikey and secretkey must be provided" err.txt
+          }
+          expect_error env CMK_API_KEY="$ADMIN_API_KEY"
+          expect_error env CMK_SECRET_KEY="$ADMIN_SECRET_KEY"
+          if "${CMK_BIN}" -p user -k "$ADMIN_API_KEY" listZones 2> err.txt; then
+            echo "expected failure for -k alone"; exit 1
+          fi
+          grep -q "both apikey and secretkey must be provided" err.txt
 
       - name: Management server log
         if: ${{ failure() && steps.start_ms.outcome != 'skipped' }}
