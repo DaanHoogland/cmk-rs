@@ -472,3 +472,58 @@ async fn shell_drops_command_line_keys_on_profile_switch() {
     };
     assert_eq!(env.api_keys().await, expected);
 }
+
+/// apache/cloudstack-cloudmonkey#232 (review): after starting with `-u`/`-k`/`-s`, changing to a
+/// profile that has only a username and password must log in with those, against its own url.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_change_to_a_password_profile_logs_in() {
+    for change in ["switch profile pw", "set profile pw"] {
+        let env = Env::new().await;
+        let config = env.home.path().join(".cmk/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[pw]\nurl = {}/client/api\nusername = alice\npassword = alicepw\ndomain = /\n\
+             apikey =\nsecretkey =\nsignaturealgorithm = HmacSHA1\n",
+            env.server.uri()
+        ));
+        std::fs::write(&config, text).unwrap();
+        std::fs::create_dir_all(env.home.path().join(".cmk/profiles")).unwrap();
+        std::fs::write(
+            env.home.path().join(".cmk/profiles/pw.cache"),
+            list_apis()["listapisresponse"].to_string(),
+        )
+        .unwrap();
+        env.on(
+            "login",
+            json!({"loginresponse": {"sessionkey": "SESSION", "username": "alice"}}),
+        )
+        .await;
+        env.on("listZones", zones()).await;
+
+        let out = env
+            .shell(
+                &["-u", "http://127.0.0.1:9/client/api", "-k", "CLIKEY", "-s", "CLISECRET"],
+                &format!("{change}\nlist zones\nexit\n"),
+            )
+            .await;
+        assert!(out.status.success(), "{change}: {}", stderr(&out));
+        assert!(!stdout(&out).contains("Error"), "{change}: {}", stdout(&out));
+        let requests = env.server.received_requests().await.unwrap();
+        let bodies: Vec<String> = requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(bodies.len(), 2, "{change}: {bodies:?}");
+        assert!(
+            bodies[0].starts_with("command=login&") && bodies[0].contains("username=alice"),
+            "{change}: {bodies:?}"
+        );
+        assert!(
+            bodies[1].starts_with("command=listZones&") && bodies[1].contains("sessionkey=SESSION"),
+            "{change}: {bodies:?}"
+        );
+        assert!(!bodies.iter().any(|b| b.contains("CLIKEY")), "{change}: {bodies:?}");
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(!saved.contains("CLI"), "{change}: {saved}");
+    }
+}
