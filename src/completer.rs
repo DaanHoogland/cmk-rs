@@ -152,11 +152,16 @@ impl CmkHelper {
         if !self.app.borrow().config.core.autocomplete {
             return (value_start, Vec::new());
         }
-        let Some((list_api, args)) = lookup_api(catalog, api, param, line) else {
+        let Some(Lookup {
+            api: list_api,
+            args,
+            value_field,
+        }) = lookup_api(catalog, api, param, line)
+        else {
             return (value_start, Vec::new());
         };
         let has_id = param.name.ends_with("id") || param.name.ends_with("ids") || list_api == "listUsageTypes";
-        let mut options = self.fetch_options(&list_api, args, has_id);
+        let mut options = self.fetch_options(&list_api, args, has_id, value_field.as_deref());
         if list_api == "listUsageTypes" {
             options.sort_by_key(|(v, _)| v.parse::<i64>().unwrap_or(i64::MAX));
         } else {
@@ -177,8 +182,15 @@ impl CmkHelper {
         (value_start, candidates)
     }
 
-    /// Calls a list API and turns its items into (value, detail) options.
-    fn fetch_options(&self, api: &str, args: Vec<(&'static str, &'static str)>, has_id: bool) -> Vec<(String, String)> {
+    /// Calls a list API and turns its items into (value, detail) options. With `value_field`,
+    /// the options are the distinct values of that field instead.
+    fn fetch_options(
+        &self,
+        api: &str,
+        args: Vec<(&'static str, &'static str)>,
+        has_id: bool,
+        value_field: Option<&str>,
+    ) -> Vec<(String, String)> {
         let Ok(client) = self.app.borrow_mut().client() else {
             return Vec::new();
         };
@@ -189,6 +201,9 @@ impl CmkHelper {
         let Ok(Ok(response)) = response else {
             return Vec::new();
         };
+        if let Some(field) = value_field {
+            return field_values(response.items(), field);
+        }
         response
             .items()
             .iter()
@@ -227,6 +242,32 @@ impl CmkHelper {
     }
 }
 
+/// The distinct, non-empty values of `field` in `items`, as options without details.
+fn field_values(items: &[Value], field: &str) -> Vec<(String, String)> {
+    let mut values: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item.get(field)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+    values.sort();
+    values.dedup();
+    values.into_iter().map(|v| (v, String::new())).collect()
+}
+
+/// Where the values for a parameter come from.
+#[derive(Debug, PartialEq)]
+struct Lookup {
+    /// The list API to call.
+    api: String,
+    args: Vec<(&'static str, &'static str)>,
+    /// Offer this field of the items, not their ids or names.
+    value_field: Option<String>,
+}
+
 /// `policy` -> `policies`, `disk` -> `disks`: the noun of the matching list API.
 fn pluralize(noun: &str) -> String {
     let consonant_y =
@@ -244,14 +285,21 @@ fn pluralize(noun: &str) -> String {
 
 /// Which list API supplies values for `param` of `api`, with the arguments to call it with.
 /// The same heuristics as Go CloudMonkey, plus the parameter's `related` APIs.
-fn lookup_api(
-    catalog: &ApiCatalog,
-    api: &ApiInfo,
-    param: &ApiParam,
-    line: &str,
-) -> Option<(String, Vec<(&'static str, &'static str)>)> {
+fn lookup_api(catalog: &ApiCatalog, api: &ApiInfo, param: &ApiParam, line: &str) -> Option<Lookup> {
     if param.kind == ParamType::Map {
         return None;
+    }
+    // `list hosts version=`: the versions the hosts report, not some other API's versions
+    // (such as the registered Kubernetes versions).
+    if param.name.eq_ignore_ascii_case("version")
+        && api.verb() == "list"
+        && api.response.iter().any(|f| f.name.eq_ignore_ascii_case("version"))
+    {
+        return Some(Lookup {
+            api: api.name.clone(),
+            args: vec![("listall", "true")],
+            value_field: Some("version".into()),
+        });
     }
     let list_with_noun = |noun: &str| {
         catalog
@@ -324,7 +372,11 @@ fn lookup_api(
     } else if api.name == "listServiceOfferings" && name == "id" && line.contains("issystem=true") {
         args.push(("issystem", "true"));
     }
-    Some((list_api, args))
+    Some(Lookup {
+        api: list_api,
+        args,
+        value_field: None,
+    })
 }
 
 #[cfg(test)]
@@ -333,7 +385,16 @@ mod tests {
     use serde_json::json;
 
     fn catalog() -> ApiCatalog {
-        ApiCatalog::from_list_apis(&json!({"count": 6, "api": [
+        ApiCatalog::from_list_apis(&json!({"count": 10, "api": [
+            {"name": "listHosts", "isasync": false,
+             "params": [{"name": "version", "type": "string"}, {"name": "zoneid", "type": "uuid"}],
+             "response": [{"name": "id"}, {"name": "name"}, {"name": "version"}]},
+            {"name": "listRouters", "isasync": false,
+             "params": [{"name": "version", "type": "string"}],
+             "response": [{"name": "name"}, {"name": "version"}]},
+            {"name": "listKubernetesSupportedVersions", "isasync": false, "params": [], "response": []},
+            {"name": "listWidgets", "isasync": false,
+             "params": [{"name": "version", "type": "string"}], "response": [{"name": "name"}]},
             {"name": "listZones", "isasync": false, "params": [], "response": []},
             {"name": "listNetworkOfferings", "isasync": false, "params": [], "response": []},
             {"name": "listStoragePools", "isasync": false, "params": [], "response": []},
@@ -354,7 +415,7 @@ mod tests {
     fn lookup(api: &str, param: &str) -> Option<(String, Vec<(&'static str, &'static str)>)> {
         let c = catalog();
         let api = c.get(api).unwrap();
-        lookup_api(&c, api, api.param(param).unwrap(), "")
+        lookup_api(&c, api, api.param(param).unwrap(), "").map(|l| (l.api, l.args))
     }
 
     #[test]
@@ -382,5 +443,46 @@ mod tests {
         assert!(args.contains(&("templatefilter", "executable")));
         assert_eq!(lookup("deleteAlerts", "ids").unwrap().0, "listAlerts");
         assert!(lookup("deployVirtualMachine", "details").is_none());
+    }
+
+    #[test]
+    fn versions_come_from_the_list_api_itself() {
+        let c = catalog();
+        for name in ["listHosts", "listRouters"] {
+            let api = c.get(name).unwrap();
+            assert_eq!(
+                lookup_api(&c, api, api.param("version").unwrap(), ""),
+                Some(Lookup {
+                    api: name.into(),
+                    args: vec![("listall", "true")],
+                    value_field: Some("version".into()),
+                })
+            );
+        }
+        // Without a `version` response field the usual heuristics apply.
+        let api = c.get("listWidgets").unwrap();
+        let found = lookup_api(&c, api, api.param("version").unwrap(), "").unwrap();
+        assert_eq!(found.api, "listKubernetesSupportedVersions");
+        assert_eq!(found.value_field, None);
+        // Other parameters of the same API are unaffected.
+        assert_eq!(lookup("listHosts", "zoneid").unwrap().0, "listZones");
+    }
+
+    #[test]
+    fn field_values_are_distinct() {
+        let items = [
+            json!({"name": "r-1", "version": "4.22.1.0", "ipaddress": "10.0.0.1"}),
+            json!({"name": "r-2", "version": "4.22.1.0"}),
+            json!({"name": "r-3", "version": "4.21.0.0"}),
+            json!({"name": "r-4", "version": ""}),
+            json!({"name": "r-5"}),
+        ];
+        assert_eq!(
+            field_values(&items, "version"),
+            [
+                ("4.21.0.0".to_owned(), String::new()),
+                ("4.22.1.0".to_owned(), String::new())
+            ]
+        );
     }
 }
