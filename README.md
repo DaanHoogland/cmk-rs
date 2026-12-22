@@ -57,6 +57,12 @@ cmk                             # interactive shell with tab completion
   apply on top of `-p`, and with `-k` or `-s` the profile's keys, username and password are not
   used at all; giving only one of the two keys is an error. In the shell, `switch profile`,
   `set profile` and setting `url` or credentials drop them, including for `|` pipelines.
+- **Changing credentials in the shell chooses which ones the session uses**
+  (apache/cloudstack-cloudmonkey#188). After `set apikey` or `set secretkey`, only keys are
+  used: a rejected key is an error, never a login with the stored username and password.
+  After `set username` or `set domain` to another value, the stored keys are not used. The
+  values are saved as usual. Only the choice is per session, and `switch profile` or
+  `set profile` resets it.
 - **Text, table, column and CSV output is deterministic.** Keys are sorted, where Go iterates
   maps in random order. Nested values are printed as compact JSON. Tables are not wrapped.
 - **Signing and transport come from cloudstack-rs.** Java-compatible URL encoding (values
