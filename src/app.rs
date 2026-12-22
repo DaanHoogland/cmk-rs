@@ -91,6 +91,8 @@ pub struct App {
     pub shell: bool,
     catalog: Option<Arc<ApiCatalog>>,
     client: Option<Client>,
+    /// The profile's API keys were rejected: log in with its username and password instead.
+    password_login: bool,
 }
 
 impl App {
@@ -100,6 +102,7 @@ impl App {
             shell,
             catalog: None,
             client: None,
+            password_login: false,
         };
         app.load_catalog();
         app
@@ -108,7 +111,7 @@ impl App {
     /// Reads the active profile's API cache, if there is one.
     fn load_catalog(&mut self) {
         let path = self.config.cache_file();
-        self.client = None;
+        self.reset_client();
         self.catalog = match std::fs::read_to_string(&path) {
             Ok(json) => match ApiCatalog::from_list_apis_json(&json) {
                 Ok(c) if !c.is_empty() => Some(Arc::new(c)),
@@ -145,6 +148,33 @@ impl App {
         Ok(client)
     }
 
+    /// Forgets the client and any switch to password login, when the profile or its credentials
+    /// change.
+    fn reset_client(&mut self) {
+        self.client = None;
+        self.password_login = false;
+    }
+
+    /// After `error`, whether to try again with the profile's username and password: the
+    /// profile's own keys (not ones from `-k`/`-s`) were rejected, and it has a password to log
+    /// in with. Switches the session to password login if so, as Go CloudMonkey does.
+    fn fall_back_to_password(&mut self, error: &Error) -> bool {
+        let p = self.config.profile();
+        let possible = error.is_auth_failure()
+            && !self.password_login
+            && !self.config.overrides.credentials_supplied()
+            && !p.apikey.is_empty()
+            && !p.secretkey.is_empty()
+            && !p.username.is_empty()
+            && !p.password.is_empty();
+        if possible {
+            tracing::debug!(%error, "API keys rejected, falling back to username/password login");
+            self.client = None;
+            self.password_login = true;
+        }
+        possible
+    }
+
     fn build_client(&self, catalog: Option<ApiCatalog>) -> Result<Client> {
         let p = self.config.profile();
         let core = &self.config.core;
@@ -152,7 +182,7 @@ impl App {
         if self.config.overrides.credentials_supplied() && (p.apikey.is_empty() || p.secretkey.is_empty()) {
             bail!("both apikey and secretkey must be provided when authenticating with keys");
         }
-        if !p.apikey.is_empty() && !p.secretkey.is_empty() {
+        if !self.password_login && !p.apikey.is_empty() && !p.secretkey.is_empty() {
             b = b.api_key(&p.apikey, &p.secretkey);
         } else if !p.username.is_empty() && !p.password.is_empty() {
             b = b.password(
@@ -287,11 +317,16 @@ impl App {
 
     /// Fetches the API list (`listApis`) and stores it as the profile's cache.
     pub async fn sync(&mut self) -> Result<usize> {
-        // A client without the old catalog, which might not know this account's listApis.
-        let client = self.build_client(None)?;
         let resp = {
             let _spinner = Spinner::start(self.shell, "discovering APIs, please wait...");
-            self.interruptible(client.request("listApis").send()).await??
+            loop {
+                // A client without the old catalog, which might not know this account's listApis.
+                let client = self.build_client(None)?;
+                match self.interruptible(client.request("listApis").send()).await? {
+                    Err(e) if self.fall_back_to_password(&e) => continue,
+                    result => break result?,
+                }
+            }
         };
         let catalog = ApiCatalog::from_list_apis(resp.value())?;
         if catalog.is_empty() {
@@ -366,16 +401,22 @@ impl App {
             eprintln!("Warning: {p}");
         }
 
-        let client = self.client()?;
         tracing::debug!(api = %api.name, params = %redacted(&parsed.params), "request");
         let wait = self.config.core.asyncblock;
-        let mut request = client.request(&api.name).params(parsed.params);
-        if api.is_async && !wait {
-            request = request.no_wait();
-        }
         let result = {
             let _spinner = Spinner::start(self.shell && api.is_async && wait, "polling for async API result");
-            self.interruptible(request.send()).await?
+            loop {
+                let mut request = self.client()?.request(&api.name).params(parsed.params.clone());
+                if api.is_async && !wait {
+                    request = request.no_wait();
+                }
+                // A rejected signature means the server did not run the API: sending it again
+                // with a session is safe.
+                match self.interruptible(request.send()).await? {
+                    Err(e) if self.fall_back_to_password(&e) => continue,
+                    result => break result,
+                }
+            }
         };
 
         let format = self.config.output().to_owned();
@@ -512,7 +553,7 @@ impl App {
             return Ok(());
         }
         self.config.set(key, &value)?;
-        self.client = None;
+        self.reset_client();
         if key == "profile" {
             self.load_catalog();
             if self.shell {

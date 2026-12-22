@@ -33,7 +33,9 @@ cmk                             # interactive shell with tab completion
   running call. `!<command>` or `shell <command>` runs a local command with `$SHELL -c`
   (`sh -c` if unset, `cmd /C` on Windows), e.g. `!ls -lR /etc/cloudstack/extensions/`.
 - **Same authentication:** API key and secret, or username, password and domain (session
-  login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`.
+  login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`. When a
+  profile has both and the server rejects its keys, cmk logs in with the username and
+  password instead, for the rest of the session (not for keys given with `-k`/`-s`).
   `postrequest`, `verifycert`, `timeout` and `asyncblock` behave as in Go cmk.
 
 ## Deliberate differences
