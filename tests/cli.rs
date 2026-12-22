@@ -152,7 +152,9 @@ fn list_apis() -> Value {
         {"name": "listZones", "isasync": false, "description": "Lists zones", "related": "",
          "params": [
             {"name": "id", "type": "uuid", "required": false, "description": "the ID of the zone"},
-            {"name": "available", "type": "boolean", "required": false, "description": "available only"}
+            {"name": "available", "type": "boolean", "required": false, "description": "available only"},
+            {"name": "page", "type": "integer", "required": false, "description": "page"},
+            {"name": "pagesize", "type": "integer", "required": false, "description": "page size"}
          ],
          "response": [{"name": "id", "description": "zone id"}, {"name": "name", "description": "zone name"}]},
         {"name": "deployVirtualMachine", "isasync": true, "description": "Creates and deploys a VM",
@@ -604,4 +606,67 @@ async fn server_errors_while_detecting_the_algorithm_are_reported() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("internal server error"), "{}", stderr(&out));
     assert_eq!(env.calls().await, ["listApis/key"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_fetches_every_page() {
+    let env = Env::new().await;
+    env.write_cache();
+    let page = |n: u32, zones: Value| {
+        Mock::given(method("POST"))
+            .and(body_string_contains("command=listZones&"))
+            .and(body_string_contains(format!("page={n}&pagesize=2&")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"listzonesresponse": {"count": 3, "zone": zones}})),
+            )
+    };
+    page(1, json!([{"id": "z1", "name": "A"}, {"id": "z2", "name": "B"}]))
+        .mount(&env.server)
+        .await;
+    page(2, json!([{"id": "z3", "name": "C"}])).mount(&env.server).await;
+
+    let out = env
+        .cmk(&["-o", "csv", "list", "zones", "page=all", "pagesize=2", "filter=id"])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "id\nz1\nz2\nz3\n");
+    assert_eq!(env.requests_for("listZones").await, 2);
+
+    let out = env.cmk(&["list", "zones", "page=all", "pagesize=2"]).await;
+    let response: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(response["count"], 3);
+    assert_eq!(response["zone"][2]["id"], "z3");
+
+    // Only APIs that page can.
+    let out = env.cmk(&["queryAsyncJobResult", "jobid=j1", "page=all"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("queryAsyncJobResult has no page parameter"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_with_no_results_prints_nothing() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", json!({"listzonesresponse": {}})).await;
+    let out = env.cmk(&["list", "zones", "page=all"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(env.requests_for("listZones").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_falls_back_to_login_like_any_call() {
+    let env = Env::new().await;
+    env.write_cache();
+    std::fs::copy(env.cache(), env.home.path().join(".cmk/profiles/stale.cache")).unwrap();
+    env.add_stale_profile("HmacSHA1").await;
+    env.on("listZones", zones()).await;
+    let out = env.cmk(&["-p", "stale", "list", "zones", "page=all"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Zone B"), "{}", stdout(&out));
+    assert_eq!(env.calls().await, ["listZones/key", "login/none", "listZones/session"]);
 }
