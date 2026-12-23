@@ -13,7 +13,7 @@ use rustyline::validate::Validator;
 use rustyline::{Context, Helper};
 use serde_json::Value;
 
-use crate::app::{App, COMMANDS, set_options};
+use crate::app::{App, COMMANDS, SHOW_SUBCOMMANDS, set_options};
 use crate::args::{EXCLUDE, FILEPATH, FILTER, is_upload_api};
 
 pub struct CmkHelper {
@@ -72,6 +72,7 @@ impl Completer for CmkHelper {
             }
             ["set"] => matching(set_options().iter().map(|(n, _)| *n), current, " "),
             ["switch"] => matching(["profile"], current, " "),
+            ["show"] => matching(SHOW_SUBCOMMANDS.iter().copied(), current, ""),
             ["set" | "switch", "profile"] => matching(app.config.profiles().iter().map(String::as_str), current, ""),
             ["set", option] => {
                 let options = set_options();
@@ -83,7 +84,7 @@ impl Completer for CmkHelper {
                 matching(values, current, "")
             }
             [
-                "help" | "api" | "exit" | "version" | "sync" | "set" | "switch" | "shell",
+                "help" | "api" | "exit" | "version" | "sync" | "set" | "switch" | "shell" | "show",
                 ..,
             ] => Vec::new(),
             [verb] => match &catalog {

@@ -130,6 +130,14 @@ impl Overrides {
     }
 }
 
+/// A profile as `show profiles` lists it: no credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub url: String,
+    pub active: bool,
+}
+
 pub struct Config {
     pub dir: PathBuf,
     pub file: PathBuf,
@@ -240,6 +248,25 @@ impl Config {
         &self.profiles
     }
 
+    /// The profiles in the file, in file order, with the active one marked. Credentials are
+    /// never included, not even ones written into a URL.
+    pub fn list_profiles(&self) -> Result<Vec<ProfileSummary>> {
+        let ini = self.read_ini()?;
+        Ok(ini
+            .profile_names()
+            .into_iter()
+            .map(|name| ProfileSummary {
+                url: ini
+                    .section(&name)
+                    .and_then(|s| s.get("url"))
+                    .map(without_userinfo)
+                    .unwrap_or_default(),
+                active: name == self.core.profile,
+                name,
+            })
+            .collect())
+    }
+
     /// Makes an existing profile active for this session (`-p`, `switch profile`), dropping any
     /// `-u`/`-k`/`-s`: they were meant for the profile in use when they were given.
     pub fn load_profile(&mut self, name: &str) -> Result<()> {
@@ -326,6 +353,19 @@ impl Config {
         fs::write(&path, data).with_context(|| format!("failed to write API cache {}", path.display()))?;
         set_private(&path);
         Ok(())
+    }
+}
+
+/// `url` without any `user:password@` in its authority.
+fn without_userinfo(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+        None => url.to_owned(),
     }
 }
 
@@ -587,6 +627,52 @@ signaturealgorithm = hmacsha512
     fn round_trips() {
         let ini = Ini::parse(GO_CONFIG);
         assert_eq!(Ini::parse(&ini.render()), ini);
+    }
+
+    #[test]
+    fn strips_userinfo_from_urls() {
+        assert_eq!(
+            without_userinfo("https://user:hunter2@cloud.example.com/client/api"),
+            "https://cloud.example.com/client/api"
+        );
+        assert_eq!(
+            without_userinfo("http://a@b@host:8080/x?u=c@d"),
+            "http://host:8080/x?u=c@d"
+        );
+        assert_eq!(without_userinfo(DEFAULT_URL), DEFAULT_URL);
+        assert_eq!(without_userinfo("/client/api?x=a@b"), "/client/api?x=a@b");
+        assert_eq!(without_userinfo(""), "");
+    }
+
+    #[test]
+    fn lists_profiles_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        fs::write(&file, GO_CONFIG.replace("https://cloud", "https://ops:hunter2@cloud")).unwrap();
+        let mut cfg = Config {
+            dir: dir.path().to_owned(),
+            history_file: dir.path().join("history"),
+            file,
+            core: Core::default(),
+            stored_profile: Profile::default(),
+            overrides: Overrides::default(),
+            profiles: Vec::new(),
+        };
+        cfg.reload().unwrap();
+        let summary = |name: &str, url: &str, active| ProfileSummary {
+            name: name.into(),
+            url: url.into(),
+            active,
+        };
+        assert_eq!(
+            cfg.list_profiles().unwrap(),
+            vec![
+                summary("localcloud", DEFAULT_URL, false),
+                summary("prod", "https://cloud.example.com/client/api", true),
+            ]
+        );
+        cfg.load_profile("localcloud").unwrap();
+        assert!(cfg.list_profiles().unwrap()[0].active);
     }
 
     #[test]

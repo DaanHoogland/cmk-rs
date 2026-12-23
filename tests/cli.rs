@@ -473,6 +473,41 @@ async fn shell_drops_command_line_keys_on_profile_switch() {
     assert_eq!(env.api_keys().await, expected);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn show_profiles_lists_profiles_offline() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    let out = env.cmk(&["show", "profiles"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let url = format!("{}/client/api", env.server.uri());
+    assert_eq!(
+        listed,
+        json!({
+            "count": 2,
+            "profile": [
+                {"name": "test", "url": url, "active": true},
+                {"name": "other", "url": url, "active": false},
+            ]
+        })
+    );
+    let text = stdout(&out);
+    for secret in ["KEY", "SECRET", "password"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    // `-p` marks another profile active, `-o` picks the format, and `switch profile` without
+    // a name lists the same.
+    let out = env.cmk(&["-p", "other", "-o", "csv", "switch", "profile"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("active,name,url\nfalse,test,{url}\ntrue,other,{url}\n")
+    );
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
 /// apache/cloudstack-cloudmonkey#232 (review): after starting with `-u`/`-k`/`-s`, changing to a
 /// profile that has only a username and password must log in with those, against its own url.
 #[tokio::test(flavor = "multi_thread")]
