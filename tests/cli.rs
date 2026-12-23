@@ -135,7 +135,8 @@ fn command(home: &Path, args: &[String]) -> std::process::Command {
         .env_remove("CMK_URL")
         .env_remove("CMK_API_KEY")
         .env_remove("CMK_SECRET_KEY")
-        .env_remove("CMK_DEBUG");
+        .env_remove("CMK_DEBUG")
+        .env_remove("CMK_SESSION_CREDENTIALS");
     command
 }
 
@@ -638,6 +639,61 @@ async fn server_errors_while_detecting_the_algorithm_are_reported() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("internal server error"), "{}", stderr(&out));
     assert_eq!(env.calls().await, ["listApis/key"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_set_in_the_shell_never_fall_back_to_login() {
+    let env = Env::new().await;
+    env.write_cache();
+    std::fs::copy(env.cache(), env.home.path().join(".cmk/profiles/stale.cache")).unwrap();
+    env.add_stale_profile("HmacSHA1").await;
+    env.on("listZones", zones()).await;
+    let mut input = "set apikey STALEKEY\nlist zones\n".to_owned();
+    if cfg!(unix) {
+        input.push_str("list zones | cat\n");
+    }
+    // Another profile and back: the fallback applies again.
+    input.push_str("switch profile test\nswitch profile stale\nlist zones\nexit\n");
+    let out = env.shell(&["-p", "stale"], &input).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("unable to verify user credentials"),
+        "{}",
+        stdout(&out)
+    );
+    let mut expected = vec!["listZones/key"];
+    if cfg!(unix) {
+        expected.push("listZones/key");
+    }
+    expected.extend(["listZones/key", "login/none", "listZones/session"]);
+    assert_eq!(env.calls().await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_username_in_the_shell_does_not_use_the_stored_keys() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", zones()).await;
+    env.on(
+        "login",
+        json!({"loginresponse": {"sessionkey": "SESSION", "username": "bob"}}),
+    )
+    .await;
+    let mut input = "set username bob\nset password pw\nlist zones\n".to_owned();
+    if cfg!(unix) {
+        input.push_str("list zones | cat\n");
+    }
+    input.push_str("exit\n");
+    let out = env.shell(&[], &input).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("Error"), "{}", stdout(&out));
+    let mut expected = vec!["login/none", "listZones/session"];
+    if cfg!(unix) {
+        expected.extend(["login/none", "listZones/session"]);
+    }
+    assert_eq!(env.calls().await, expected);
+    let requests = env.server.received_requests().await.unwrap();
+    assert!(String::from_utf8_lossy(&requests[0].body).contains("username=bob"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,7 +13,7 @@ use cloudstack_rs::{
 use serde_json::Value;
 
 use crate::args::{self, is_upload_api};
-use crate::config::{Config, OUTPUT_FORMATS, ProfileSummary, SIGNATURE_ALGORITHMS};
+use crate::config::{Config, CredentialMode, OUTPUT_FORMATS, ProfileSummary, SIGNATURE_ALGORITHMS};
 use crate::output;
 use crate::ui::{self, Spinner};
 
@@ -286,6 +286,10 @@ impl App {
                 None => command.env_remove(var),
             };
         }
+        match o.credentials.as_env() {
+            Some(mode) => command.env(CredentialMode::ENV, mode),
+            None => command.env_remove(CredentialMode::ENV),
+        };
         let status = command.status().context("failed to run bash")?;
         if !status.success() {
             bail!("pipeline exited with {status}");

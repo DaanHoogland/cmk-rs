@@ -22,7 +22,7 @@ use rustyline::{CompletionType, Editor};
 
 use app::{App, Flow};
 use completer::CmkHelper;
-use config::{Config, OUTPUT_FORMATS};
+use config::{Config, CredentialMode, OUTPUT_FORMATS};
 
 /// Flags as in Go CloudMonkey; each can also come from its environment variable.
 #[derive(Parser, Debug)]
@@ -108,6 +108,10 @@ fn run(cli: Cli) -> Result<()> {
     config.overrides.url = cli.url.filter(|u| !u.is_empty());
     config.overrides.apikey = cli.api_key.filter(|k| !k.is_empty());
     config.overrides.secretkey = cli.secret_key.filter(|s| !s.is_empty());
+    // Set by the shell for the `cmk` of a `|` pipeline.
+    if let Ok(mode) = std::env::var(CredentialMode::ENV) {
+        config.overrides.credentials = CredentialMode::from_env(&mode);
+    }
     tracing::debug!(args = ?std::env::args().collect::<Vec<_>>(), "command line");
 
     let runtime = tokio::runtime::Runtime::new()?;

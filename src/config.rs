@@ -106,13 +106,50 @@ impl Profile {
     }
 }
 
-/// `-u`, `-k`, `-s` and `-o` apply to this run only and are never written to the file.
+/// Which of the profile's stored credentials this session may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CredentialMode {
+    /// The keys, falling back to username and password when the server rejects them.
+    #[default]
+    Any,
+    /// Only the keys: `set apikey`/`set secretkey` chose them, so a mistyped key must not
+    /// turn into a login as whoever the stored username is.
+    Keys,
+    /// Only username and password: `set username`/`set domain` chose another user, whom the
+    /// stored keys do not belong to.
+    Password,
+}
+
+impl CredentialMode {
+    /// Carries the mode to the `cmk` of a shell pipeline.
+    pub const ENV: &str = "CMK_SESSION_CREDENTIALS";
+
+    pub fn as_env(self) -> Option<&'static str> {
+        match self {
+            CredentialMode::Any => None,
+            CredentialMode::Keys => Some("keys"),
+            CredentialMode::Password => Some("password"),
+        }
+    }
+
+    pub fn from_env(value: &str) -> Self {
+        match value {
+            "keys" => CredentialMode::Keys,
+            "password" => CredentialMode::Password,
+            _ => CredentialMode::Any,
+        }
+    }
+}
+
+/// `-u`, `-k`, `-s` and `-o` apply to this run only and are never written to the file; so does
+/// the credential mode set by changing credentials in the shell.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub url: Option<String>,
     pub apikey: Option<String>,
     pub secretkey: Option<String>,
     pub output: Option<String>,
+    pub credentials: CredentialMode,
 }
 
 impl Overrides {
@@ -122,11 +159,12 @@ impl Overrides {
         self.apikey.is_some() || self.secretkey.is_some()
     }
 
-    /// Drops `-u`, `-k` and `-s`, when another profile or other credentials are chosen.
+    /// Drops `-u`, `-k`, `-s` and the credential mode, when another profile is chosen.
     fn clear_connection(&mut self) {
         self.url = None;
         self.apikey = None;
         self.secretkey = None;
+        self.credentials = CredentialMode::Any;
     }
 }
 
@@ -224,8 +262,9 @@ impl Config {
         self.reload()
     }
 
-    /// The profile in effect: the stored one with `-u`/`-k`/`-s` applied. Supplied keys replace
-    /// all stored credentials, so a missing half is not filled in from the profile.
+    /// The profile in effect: the stored one with `-u`/`-k`/`-s` and the credential mode applied.
+    /// Supplied keys replace all stored credentials, so a missing half is not filled in from the
+    /// profile.
     pub fn profile(&self) -> Profile {
         let mut p = self.stored_profile.clone();
         if let Some(url) = &self.overrides.url {
@@ -236,6 +275,17 @@ impl Config {
             p.secretkey = self.overrides.secretkey.clone().unwrap_or_default();
             p.username.clear();
             p.password.clear();
+        }
+        match self.overrides.credentials {
+            CredentialMode::Any => {}
+            CredentialMode::Keys => {
+                p.username.clear();
+                p.password.clear();
+            }
+            CredentialMode::Password => {
+                p.apikey.clear();
+                p.secretkey.clear();
+            }
         }
         p
     }
@@ -287,6 +337,12 @@ impl Config {
             bail!("value for '{key}' must not be empty");
         }
         let flag = || value == "true";
+        let changes = |old: &str| old != value;
+        let another_user = match key {
+            "username" => changes(&self.stored_profile.username),
+            "domain" => changes(&self.stored_profile.domain),
+            _ => false,
+        };
         match key {
             "prompt" => self.core.prompt = value.into(),
             "asyncblock" => self.core.asyncblock = flag(),
@@ -326,10 +382,16 @@ impl Config {
             "profile" => self.overrides.clear_connection(),
             "url" => self.overrides.url = None,
             // Credentials set in the shell replace keys from the command line.
-            "apikey" | "secretkey" | "username" | "password" => {
+            "apikey" | "secretkey" | "username" | "password" | "domain" => {
                 self.overrides.apikey = None;
                 self.overrides.secretkey = None;
             }
+            _ => {}
+        }
+        // Changing credentials chooses which kind this session uses (apache/cloudstack-cloudmonkey#188).
+        match key {
+            "apikey" | "secretkey" => self.overrides.credentials = CredentialMode::Keys,
+            _ if another_user => self.overrides.credentials = CredentialMode::Password,
             _ => {}
         }
         self.save()
@@ -627,6 +689,78 @@ signaturealgorithm = hmacsha512
     fn round_trips() {
         let ini = Ini::parse(GO_CONFIG);
         assert_eq!(Ini::parse(&ini.render()), ini);
+    }
+
+    fn config_with(text: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        fs::write(&file, text).unwrap();
+        let mut cfg = Config {
+            dir: dir.path().to_owned(),
+            history_file: dir.path().join("history"),
+            file,
+            core: Core::default(),
+            stored_profile: Profile::default(),
+            overrides: Overrides::default(),
+            profiles: Vec::new(),
+        };
+        cfg.reload().unwrap();
+        (dir, cfg)
+    }
+
+    #[test]
+    fn changing_credentials_picks_which_kind_is_used() {
+        let (_dir, mut cfg) = config_with(&GO_CONFIG.replace("apikey             = abc#def;x", "apikey = K"));
+        let p = cfg.profile();
+        assert_eq!((p.apikey.as_str(), p.username.as_str()), ("K", "ops"));
+
+        // New keys: never fall back to the stored username and password.
+        cfg.set("apikey", "K2").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Keys);
+        let p = cfg.profile();
+        assert_eq!(
+            (p.apikey.as_str(), p.username.as_str(), p.password.as_str()),
+            ("K2", "", "")
+        );
+
+        // Another user: the stored keys are not theirs.
+        cfg.set("username", "bob").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Password);
+        let p = cfg.profile();
+        assert_eq!(
+            (p.apikey.as_str(), p.secretkey.as_str(), p.username.as_str()),
+            ("", "", "bob")
+        );
+        // Nothing is removed from the file.
+        let text = fs::read_to_string(&cfg.file).unwrap();
+        assert!(text.contains("apikey = K2"), "{text}");
+
+        // The same username or domain again changes nothing; another domain is another user.
+        cfg.set("apikey", "K2").unwrap();
+        cfg.set("username", "bob").unwrap();
+        cfg.set("domain", "/").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Keys);
+        cfg.set("domain", "/sub").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Password);
+        // A password alone keeps the mode.
+        cfg.set("password", "pw").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Password);
+
+        // Another profile starts over.
+        cfg.load_profile("localcloud").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Any);
+        cfg.set("apikey", "L").unwrap();
+        cfg.set("profile", "prod").unwrap();
+        assert_eq!(cfg.overrides.credentials, CredentialMode::Any);
+    }
+
+    #[test]
+    fn credential_mode_round_trips_through_the_environment() {
+        for mode in [CredentialMode::Keys, CredentialMode::Password] {
+            assert_eq!(CredentialMode::from_env(mode.as_env().unwrap()), mode);
+        }
+        assert_eq!(CredentialMode::Any.as_env(), None);
+        assert_eq!(CredentialMode::from_env("bogus"), CredentialMode::Any);
     }
 
     #[test]
