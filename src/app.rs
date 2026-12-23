@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cloudstack_rs::{ApiCatalog, ApiInfo, Client, Discovery, Error, HttpMethod, ParamProblem, ParamValue, Validation};
+use cloudstack_rs::{
+    ApiCatalog, ApiInfo, Client, DEFAULT_PAGE_SIZE, Discovery, Error, HttpMethod, ParamProblem, ParamValue, Params,
+    Validation,
+};
 use serde_json::Value;
 
 use crate::args::{self, is_upload_api};
-use crate::config::{Config, CredentialMode, OUTPUT_FORMATS, SIGNATURE_ALGORITHMS};
+use crate::config::{Config, CredentialMode, OUTPUT_FORMATS, ProfileSummary, SIGNATURE_ALGORITHMS};
 use crate::output;
 use crate::ui::{self, Spinner};
 
@@ -21,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "Help"),
     ("set", "Configures options for cmk"),
     ("shell", "Runs a local shell command (or prefix with '!')"),
+    ("show", "Shows local cmk settings, such as the configured profiles"),
     ("switch", "Switches profile"),
     ("sync", "Discovers and updates APIs"),
     ("version", "Version info"),
@@ -304,6 +308,7 @@ impl App {
             "help" => self.help(rest).await?,
             "set" => self.set(rest)?,
             "switch" => self.switch(rest)?,
+            "show" => self.show(rest)?,
             "version" => println!("{} {}", ui::name(), ui::VERSION),
             "shell" => self.run_shell(&rest.join(" ")).await?,
             // `sync` with arguments is an API (e.g. `sync storagepool`).
@@ -405,18 +410,33 @@ impl App {
             eprintln!("Warning: {p}");
         }
 
+        if parsed.all_pages && api.param(args::PAGE).is_none() {
+            bail!("page=all: {} has no page parameter", api.name);
+        }
+
         tracing::debug!(api = %api.name, params = %redacted(&parsed.params), "request");
         let wait = self.config.core.asyncblock;
         let result = {
-            let _spinner = Spinner::start(self.shell && api.is_async && wait, "polling for async API result");
+            let _spinner = if parsed.all_pages {
+                Spinner::start(self.shell, "fetching all pages")
+            } else {
+                Spinner::start(self.shell && api.is_async && wait, "polling for async API result")
+            };
             loop {
-                let mut request = self.client()?.request(&api.name).params(parsed.params.clone());
-                if api.is_async && !wait {
-                    request = request.no_wait();
-                }
+                let client = self.client()?;
+                let attempt = if parsed.all_pages {
+                    self.interruptible(fetch_all_pages(&client, &api.name, parsed.params.clone()))
+                        .await?
+                } else {
+                    let mut request = client.request(&api.name).params(parsed.params.clone());
+                    if api.is_async && !wait {
+                        request = request.no_wait();
+                    }
+                    self.interruptible(request.send()).await?.map(|r| r.into_value())
+                };
                 // A rejected signature means the server did not run the API: sending it again
                 // with a session is safe.
-                match self.interruptible(request.send()).await? {
+                match attempt {
                     Err(e) if self.fall_back_to_password(&e) => continue,
                     result => break result,
                 }
@@ -426,8 +446,7 @@ impl App {
         let format = self.config.output().to_owned();
         let mut stdout = io::stdout().lock();
         match result {
-            Ok(resp) => {
-                let value = resp.into_value();
+            Ok(value) => {
                 tracing::debug!(response = %value, "response");
                 let Value::Object(map) = value else {
                     writeln!(stdout, "{value}")?;
@@ -573,18 +592,48 @@ impl App {
             return Ok(());
         }
         if words.last().is_some_and(|w| w == "-h") {
-            println!("Usage: switch <subcommand> <option>. Press tab-tab to see available subcommands and options.");
+            println!(
+                "Usage: switch <subcommand> <option>. Press tab-tab to see available subcommands and options. \
+                 Run \"switch profile\" without a name to list the configured profiles."
+            );
             return Ok(());
         }
         if words[0] != "profile" {
             bail!("Invalid value for switch. Supported values: profile");
         }
         let name = words[1..].join(" ").trim().to_owned();
+        if name.is_empty() {
+            return self.print_profiles();
+        }
         self.config.load_profile(&name)?;
         self.load_catalog();
         if self.shell {
             self.print_profile();
         }
+        Ok(())
+    }
+
+    fn show(&self, words: &[String]) -> Result<()> {
+        if words.is_empty() || words.last().is_some_and(|w| w == "-h") {
+            println!(
+                "Usage: show <subcommand>. Supported sub-commands: {}",
+                SHOW_SUBCOMMANDS.join(", ")
+            );
+            return Ok(());
+        }
+        match words[0].as_str() {
+            "profiles" => self.print_profiles(),
+            other => bail!(
+                "Invalid sub-command for show: {other}. Supported sub-commands: {}",
+                SHOW_SUBCOMMANDS.join(", ")
+            ),
+        }
+    }
+
+    /// The configured profiles, in the configured output format.
+    fn print_profiles(&self) -> Result<()> {
+        let response = profiles_response(&self.config.list_profiles()?);
+        output::print(&mut io::stdout().lock(), self.config.output(), &response, &[], &[])?;
         Ok(())
     }
 
@@ -598,6 +647,21 @@ impl App {
         println!("Total APIs:  {}", self.catalog.as_ref().map_or(0, |c| c.len()));
         println!();
     }
+}
+
+/// `show` sub-commands.
+pub const SHOW_SUBCOMMANDS: &[&str] = &["profiles"];
+
+/// The profiles as an API-like response, so every output format can print them.
+fn profiles_response(profiles: &[ProfileSummary]) -> serde_json::Map<String, Value> {
+    let rows: Vec<Value> = profiles
+        .iter()
+        .map(|p| serde_json::json!({"name": p.name, "url": p.url, "active": p.active}))
+        .collect();
+    let mut response = serde_json::Map::new();
+    response.insert("count".into(), rows.len().into());
+    response.insert("profile".into(), rows.into());
+    response
 }
 
 pub fn print_api_help(api: &ApiInfo) {
@@ -628,6 +692,49 @@ pub fn print_api_help(api: &ApiInfo) {
             println!("{:34}{line}", "");
         }
     }
+}
+
+/// Every page of a list API, as one response: `count` and all items under the usual key.
+/// Pages hold `pagesize` items (when given) or [`DEFAULT_PAGE_SIZE`]; fetching stops when
+/// `count` items arrived or a page comes back empty.
+async fn fetch_all_pages(client: &Client, api: &str, params: Params) -> cloudstack_rs::Result<Value> {
+    let page_size = match params.get("pagesize") {
+        Some(ParamValue::Value(v)) => v.trim().parse().unwrap_or(DEFAULT_PAGE_SIZE),
+        _ => DEFAULT_PAGE_SIZE,
+    };
+    let mut key = None;
+    let mut items = Vec::new();
+    for page in 1u32.. {
+        let response = client
+            .request(api)
+            .params(params.clone())
+            .param("page", page)
+            .param("pagesize", page_size)
+            .send()
+            .await?;
+        let total = response.count();
+        if key.is_none() {
+            key = response.items_key().map(str::to_owned);
+        }
+        let got = response.into_items();
+        tracing::debug!(page, items = got.len(), ?total, "fetched page");
+        let done = got.is_empty()
+            || match total {
+                Some(total) => (items.len() + got.len()) as u64 >= total,
+                // Without a count, a short page is the last one.
+                None => got.len() < page_size as usize,
+            };
+        items.extend(got);
+        if done {
+            break;
+        }
+    }
+    let mut response = serde_json::Map::new();
+    if let Some(key) = key {
+        response.insert("count".into(), items.len().into());
+        response.insert(key, items.into());
+    }
+    Ok(Value::Object(response))
 }
 
 /// Command-line arguments without `-p`, `-u`, `-k`, `-s` and `-o` (in any of their spellings)
@@ -738,6 +845,36 @@ mod tests {
         assert_eq!(
             without_session_flags(args.iter().map(|a| a.to_string())),
             vec!["-d", "-c", "/tmp/cfg"]
+        );
+    }
+
+    #[test]
+    fn profiles_response_has_no_credentials() {
+        let response = profiles_response(&[
+            ProfileSummary {
+                name: "localcloud".into(),
+                url: "http://localhost:8080/client/api".into(),
+                active: true,
+            },
+            ProfileSummary {
+                name: "prod".into(),
+                url: "https://cloud.example.com/client/api".into(),
+                active: false,
+            },
+        ]);
+        assert_eq!(
+            Value::Object(response),
+            serde_json::json!({
+                "count": 2,
+                "profile": [
+                    {"name": "localcloud", "url": "http://localhost:8080/client/api", "active": true},
+                    {"name": "prod", "url": "https://cloud.example.com/client/api", "active": false},
+                ]
+            })
+        );
+        assert_eq!(
+            Value::Object(profiles_response(&[])),
+            serde_json::json!({"count": 0, "profile": []})
         );
     }
 

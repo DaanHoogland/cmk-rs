@@ -9,6 +9,9 @@ use cloudstack_rs::{ParamValue, Params};
 pub const FILTER: &str = "filter";
 pub const EXCLUDE: &str = "exclude";
 pub const FILEPATH: &str = "filepath";
+/// `page=all`: fetch every page of a list API and print them as one response.
+pub const PAGE: &str = "page";
+pub const ALL_PAGES: &str = "all";
 
 pub fn is_upload_api(name: &str) -> bool {
     matches!(
@@ -24,6 +27,8 @@ pub struct ApiArgs {
     pub exclude: Vec<String>,
     /// From `filepath=`, for the `getUploadParamsFor*` APIs.
     pub files: Option<Vec<PathBuf>>,
+    /// `page=all` was given.
+    pub all_pages: bool,
     /// Words that are not `name=value`; they are ignored.
     pub ignored: Vec<String>,
 }
@@ -44,6 +49,7 @@ pub fn parse(words: &[String], upload_api: bool) -> Result<ApiArgs> {
             FILTER => out.filter.extend(split_keys(value)),
             EXCLUDE => out.exclude.extend(split_keys(value)),
             FILEPATH if upload_api => out.files = Some(file_list(value)?),
+            PAGE if value.eq_ignore_ascii_case(ALL_PAGES) => out.all_pages = true,
             _ => {
                 let value = value
                     .strip_prefix('"')
@@ -142,6 +148,18 @@ mod tests {
         assert_eq!(a.filter, vec!["id", "name"]);
         assert_eq!(a.exclude, vec!["nic"]);
         assert_eq!(a.ignored, vec!["stray"]);
+        assert!(!a.all_pages);
+    }
+
+    #[test]
+    fn page_all_is_not_sent() {
+        let a = parse(&words(&["page=ALL", "pagesize=2"]), false).unwrap();
+        assert!(a.all_pages);
+        assert!(!a.params.contains("page"));
+        assert!(a.params.contains("pagesize"));
+        let a = parse(&words(&["page=3"]), false).unwrap();
+        assert!(!a.all_pages);
+        assert_eq!(a.params.get("page"), Some(&ParamValue::Value("3".into())));
     }
 
     #[test]
