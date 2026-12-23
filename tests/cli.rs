@@ -430,6 +430,38 @@ async fn command_line_keys_apply_on_top_of_the_profile() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn set_with_command_line_overrides_keeps_the_profile_intact() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.add_other_profile();
+    let config_file = env.home.path().join(".cmk/config");
+    let before = std::fs::read_to_string(&config_file).unwrap();
+    let other = |text: &str| text[text.find("[other]").unwrap()..].trim_end().to_owned();
+
+    // `set` saves the active profile; `-u`/`-k`/`-s` must not end up in it, nor blank its
+    // stored username and password.
+    let out = env
+        .cmk(&[
+            "-p",
+            "other",
+            "-u",
+            "http://elsewhere:8080/client/api",
+            "-k",
+            "CLIKEY",
+            "-s",
+            "CLISECRET",
+            "set",
+            "output",
+            "table",
+        ])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let after = std::fs::read_to_string(&config_file).unwrap();
+    assert!(after.contains("output = table"), "{after}");
+    assert_eq!(other(&after), other(&before));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn half_a_key_pair_never_falls_back_to_the_profile() {
     let env = Env::new().await;
     env.write_cache();
