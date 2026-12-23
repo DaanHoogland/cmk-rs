@@ -65,6 +65,10 @@ cmk                             # interactive shell with tab completion
 - **With `signaturealgorithm = auto`, the detected algorithm is not written back** to the
   config file. It is detected again in each new process, which costs at most one extra
   request.
+- **`page=all` fetches every page** of a list API and prints them as one response
+  (apache/cloudstack-cloudmonkey#153, not in Go cmk): `list virtualmachines page=all`. Pages
+  hold `pagesize` items when given, otherwise 500; filters and output formats apply to the
+  whole result.
 - **`-d` debug output** goes to stderr through `tracing`, with secrets in parameters masked.
   `set debug true` turns it on in the shell.
 

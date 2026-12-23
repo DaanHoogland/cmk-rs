@@ -14,7 +14,7 @@ use rustyline::{Context, Helper};
 use serde_json::Value;
 
 use crate::app::{App, COMMANDS, set_options};
-use crate::args::{EXCLUDE, FILEPATH, FILTER, is_upload_api};
+use crate::args::{ALL_PAGES, EXCLUDE, FILEPATH, FILTER, PAGE, is_upload_api};
 
 pub struct CmkHelper {
     pub app: Rc<RefCell<App>>,
@@ -131,6 +131,9 @@ impl CmkHelper {
         };
         let value_start = start + name.len() + 1;
 
+        if name == PAGE && api.param(PAGE).is_some() {
+            return (value_start, matching([ALL_PAGES], value, " "));
+        }
         if name == FILTER || name == EXCLUDE {
             // Comma-separated response keys; complete the last one.
             let (done, last) = value.rsplit_once(',').unwrap_or(("", value));
