@@ -13,7 +13,7 @@ use cloudstack_rs::{
 use serde_json::Value;
 
 use crate::args::{self, is_upload_api};
-use crate::config::{Config, OUTPUT_FORMATS, SIGNATURE_ALGORITHMS};
+use crate::config::{Config, OUTPUT_FORMATS, ProfileSummary, SIGNATURE_ALGORITHMS};
 use crate::output;
 use crate::ui::{self, Spinner};
 
@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "Help"),
     ("set", "Configures options for cmk"),
     ("shell", "Runs a local shell command (or prefix with '!')"),
+    ("show", "Shows local cmk settings, such as the configured profiles"),
     ("switch", "Switches profile"),
     ("sync", "Discovers and updates APIs"),
     ("version", "Version info"),
@@ -303,6 +304,7 @@ impl App {
             "help" => self.help(rest).await?,
             "set" => self.set(rest)?,
             "switch" => self.switch(rest)?,
+            "show" => self.show(rest)?,
             "version" => println!("{} {}", ui::name(), ui::VERSION),
             "shell" => self.run_shell(&rest.join(" ")).await?,
             // `sync` with arguments is an API (e.g. `sync storagepool`).
@@ -586,18 +588,48 @@ impl App {
             return Ok(());
         }
         if words.last().is_some_and(|w| w == "-h") {
-            println!("Usage: switch <subcommand> <option>. Press tab-tab to see available subcommands and options.");
+            println!(
+                "Usage: switch <subcommand> <option>. Press tab-tab to see available subcommands and options. \
+                 Run \"switch profile\" without a name to list the configured profiles."
+            );
             return Ok(());
         }
         if words[0] != "profile" {
             bail!("Invalid value for switch. Supported values: profile");
         }
         let name = words[1..].join(" ").trim().to_owned();
+        if name.is_empty() {
+            return self.print_profiles();
+        }
         self.config.load_profile(&name)?;
         self.load_catalog();
         if self.shell {
             self.print_profile();
         }
+        Ok(())
+    }
+
+    fn show(&self, words: &[String]) -> Result<()> {
+        if words.is_empty() || words.last().is_some_and(|w| w == "-h") {
+            println!(
+                "Usage: show <subcommand>. Supported sub-commands: {}",
+                SHOW_SUBCOMMANDS.join(", ")
+            );
+            return Ok(());
+        }
+        match words[0].as_str() {
+            "profiles" => self.print_profiles(),
+            other => bail!(
+                "Invalid sub-command for show: {other}. Supported sub-commands: {}",
+                SHOW_SUBCOMMANDS.join(", ")
+            ),
+        }
+    }
+
+    /// The configured profiles, in the configured output format.
+    fn print_profiles(&self) -> Result<()> {
+        let response = profiles_response(&self.config.list_profiles()?);
+        output::print(&mut io::stdout().lock(), self.config.output(), &response, &[], &[])?;
         Ok(())
     }
 
@@ -611,6 +643,21 @@ impl App {
         println!("Total APIs:  {}", self.catalog.as_ref().map_or(0, |c| c.len()));
         println!();
     }
+}
+
+/// `show` sub-commands.
+pub const SHOW_SUBCOMMANDS: &[&str] = &["profiles"];
+
+/// The profiles as an API-like response, so every output format can print them.
+fn profiles_response(profiles: &[ProfileSummary]) -> serde_json::Map<String, Value> {
+    let rows: Vec<Value> = profiles
+        .iter()
+        .map(|p| serde_json::json!({"name": p.name, "url": p.url, "active": p.active}))
+        .collect();
+    let mut response = serde_json::Map::new();
+    response.insert("count".into(), rows.len().into());
+    response.insert("profile".into(), rows.into());
+    response
 }
 
 pub fn print_api_help(api: &ApiInfo) {
@@ -794,6 +841,36 @@ mod tests {
         assert_eq!(
             without_session_flags(args.iter().map(|a| a.to_string())),
             vec!["-d", "-c", "/tmp/cfg"]
+        );
+    }
+
+    #[test]
+    fn profiles_response_has_no_credentials() {
+        let response = profiles_response(&[
+            ProfileSummary {
+                name: "localcloud".into(),
+                url: "http://localhost:8080/client/api".into(),
+                active: true,
+            },
+            ProfileSummary {
+                name: "prod".into(),
+                url: "https://cloud.example.com/client/api".into(),
+                active: false,
+            },
+        ]);
+        assert_eq!(
+            Value::Object(response),
+            serde_json::json!({
+                "count": 2,
+                "profile": [
+                    {"name": "localcloud", "url": "http://localhost:8080/client/api", "active": true},
+                    {"name": "prod", "url": "https://cloud.example.com/client/api", "active": false},
+                ]
+            })
+        );
+        assert_eq!(
+            Value::Object(profiles_response(&[])),
+            serde_json::json!({"count": 0, "profile": []})
         );
     }
 

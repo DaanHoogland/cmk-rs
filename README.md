@@ -22,6 +22,9 @@ cmk                             # interactive shell with tab completion
 - **Same commands:** `sync`, `set <option> <value>`, `switch profile <name>`, `help [api]`,
   `version`, `exit`, plus any API as `listZones` or `list zones`, and `<api> -h` for its
   documentation.
+- **Listing profiles:** `show profiles` (or `switch profile` without a name) lists each
+  profile's name, URL and whether it is active, in the `-o` output format. Keys, passwords
+  and any `user:password@` in a URL are never printed.
 - **Same API arguments:** `name=value`, `name=@file` (value read from the file), map
   parameters as `details[0].cpuNumber=2`, and the pseudo-parameters `filter=a,b`,
   `exclude=a,b` and `filepath=` (uploads for `getUploadParamsForIso/Template/Volume`).
