@@ -36,7 +36,9 @@ cmk                             # interactive shell with tab completion
   running call. `!<command>` or `shell <command>` runs a local command with `$SHELL -c`
   (`sh -c` if unset, `cmd /C` on Windows), e.g. `!ls -lR /etc/cloudstack/extensions/`.
 - **Same authentication:** API key and secret, or username, password and domain (session
-  login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`.
+  login, 2FA prompt). The signature algorithm is `auto`, `HmacSHA1` or `HmacSHA512`. When a
+  profile has both and the server rejects its keys, cmk logs in with the username and
+  password instead, for the rest of the session (not for keys given with `-k`/`-s`).
   `postrequest`, `verifycert`, `timeout` and `asyncblock` behave as in Go cmk.
 
 ## Deliberate differences
@@ -66,6 +68,10 @@ cmk                             # interactive shell with tab completion
 - **With `signaturealgorithm = auto`, the detected algorithm is not written back** to the
   config file. It is detected again in each new process, which costs at most one extra
   request.
+- **`page=all` fetches every page** of a list API and prints them as one response
+  (apache/cloudstack-cloudmonkey#153, not in Go cmk): `list virtualmachines page=all`. Pages
+  hold `pagesize` items when given, otherwise 500; filters and output formats apply to the
+  whole result.
 - **`-d` debug output** goes to stderr through `tracing`, with secrets in parameters masked.
   `set debug true` turns it on in the shell.
 

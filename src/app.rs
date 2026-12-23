@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cloudstack_rs::{ApiCatalog, ApiInfo, Client, Discovery, Error, HttpMethod, ParamProblem, ParamValue, Validation};
+use cloudstack_rs::{
+    ApiCatalog, ApiInfo, Client, DEFAULT_PAGE_SIZE, Discovery, Error, HttpMethod, ParamProblem, ParamValue, Params,
+    Validation,
+};
 use serde_json::Value;
 
 use crate::args::{self, is_upload_api};
@@ -92,6 +95,8 @@ pub struct App {
     pub shell: bool,
     catalog: Option<Arc<ApiCatalog>>,
     client: Option<Client>,
+    /// The profile's API keys were rejected: log in with its username and password instead.
+    password_login: bool,
 }
 
 impl App {
@@ -101,6 +106,7 @@ impl App {
             shell,
             catalog: None,
             client: None,
+            password_login: false,
         };
         app.load_catalog();
         app
@@ -109,7 +115,7 @@ impl App {
     /// Reads the active profile's API cache, if there is one.
     fn load_catalog(&mut self) {
         let path = self.config.cache_file();
-        self.client = None;
+        self.reset_client();
         self.catalog = match std::fs::read_to_string(&path) {
             Ok(json) => match ApiCatalog::from_list_apis_json(&json) {
                 Ok(c) if !c.is_empty() => Some(Arc::new(c)),
@@ -146,6 +152,33 @@ impl App {
         Ok(client)
     }
 
+    /// Forgets the client and any switch to password login, when the profile or its credentials
+    /// change.
+    fn reset_client(&mut self) {
+        self.client = None;
+        self.password_login = false;
+    }
+
+    /// After `error`, whether to try again with the profile's username and password: the
+    /// profile's own keys (not ones from `-k`/`-s`) were rejected, and it has a password to log
+    /// in with. Switches the session to password login if so, as Go CloudMonkey does.
+    fn fall_back_to_password(&mut self, error: &Error) -> bool {
+        let p = self.config.profile();
+        let possible = error.is_auth_failure()
+            && !self.password_login
+            && !self.config.overrides.credentials_supplied()
+            && !p.apikey.is_empty()
+            && !p.secretkey.is_empty()
+            && !p.username.is_empty()
+            && !p.password.is_empty();
+        if possible {
+            tracing::debug!(%error, "API keys rejected, falling back to username/password login");
+            self.client = None;
+            self.password_login = true;
+        }
+        possible
+    }
+
     fn build_client(&self, catalog: Option<ApiCatalog>) -> Result<Client> {
         let p = self.config.profile();
         let core = &self.config.core;
@@ -153,7 +186,7 @@ impl App {
         if self.config.overrides.credentials_supplied() && (p.apikey.is_empty() || p.secretkey.is_empty()) {
             bail!("both apikey and secretkey must be provided when authenticating with keys");
         }
-        if !p.apikey.is_empty() && !p.secretkey.is_empty() {
+        if !self.password_login && !p.apikey.is_empty() && !p.secretkey.is_empty() {
             b = b.api_key(&p.apikey, &p.secretkey);
         } else if !p.username.is_empty() && !p.password.is_empty() {
             b = b.password(
@@ -289,11 +322,16 @@ impl App {
 
     /// Fetches the API list (`listApis`) and stores it as the profile's cache.
     pub async fn sync(&mut self) -> Result<usize> {
-        // A client without the old catalog, which might not know this account's listApis.
-        let client = self.build_client(None)?;
         let resp = {
             let _spinner = Spinner::start(self.shell, "discovering APIs, please wait...");
-            self.interruptible(client.request("listApis").send()).await??
+            loop {
+                // A client without the old catalog, which might not know this account's listApis.
+                let client = self.build_client(None)?;
+                match self.interruptible(client.request("listApis").send()).await? {
+                    Err(e) if self.fall_back_to_password(&e) => continue,
+                    result => break result?,
+                }
+            }
         };
         let catalog = ApiCatalog::from_list_apis(resp.value())?;
         if catalog.is_empty() {
@@ -368,23 +406,43 @@ impl App {
             eprintln!("Warning: {p}");
         }
 
-        let client = self.client()?;
+        if parsed.all_pages && api.param(args::PAGE).is_none() {
+            bail!("page=all: {} has no page parameter", api.name);
+        }
+
         tracing::debug!(api = %api.name, params = %redacted(&parsed.params), "request");
         let wait = self.config.core.asyncblock;
-        let mut request = client.request(&api.name).params(parsed.params);
-        if api.is_async && !wait {
-            request = request.no_wait();
-        }
         let result = {
-            let _spinner = Spinner::start(self.shell && api.is_async && wait, "polling for async API result");
-            self.interruptible(request.send()).await?
+            let _spinner = if parsed.all_pages {
+                Spinner::start(self.shell, "fetching all pages")
+            } else {
+                Spinner::start(self.shell && api.is_async && wait, "polling for async API result")
+            };
+            loop {
+                let client = self.client()?;
+                let attempt = if parsed.all_pages {
+                    self.interruptible(fetch_all_pages(&client, &api.name, parsed.params.clone()))
+                        .await?
+                } else {
+                    let mut request = client.request(&api.name).params(parsed.params.clone());
+                    if api.is_async && !wait {
+                        request = request.no_wait();
+                    }
+                    self.interruptible(request.send()).await?.map(|r| r.into_value())
+                };
+                // A rejected signature means the server did not run the API: sending it again
+                // with a session is safe.
+                match attempt {
+                    Err(e) if self.fall_back_to_password(&e) => continue,
+                    result => break result,
+                }
+            }
         };
 
         let format = self.config.output().to_owned();
         let mut stdout = io::stdout().lock();
         match result {
-            Ok(resp) => {
-                let value = resp.into_value();
+            Ok(value) => {
                 tracing::debug!(response = %value, "response");
                 let Value::Object(map) = value else {
                     writeln!(stdout, "{value}")?;
@@ -514,7 +572,7 @@ impl App {
             return Ok(());
         }
         self.config.set(key, &value)?;
-        self.client = None;
+        self.reset_client();
         if key == "profile" {
             self.load_catalog();
             if self.shell {
@@ -630,6 +688,49 @@ pub fn print_api_help(api: &ApiInfo) {
             println!("{:34}{line}", "");
         }
     }
+}
+
+/// Every page of a list API, as one response: `count` and all items under the usual key.
+/// Pages hold `pagesize` items (when given) or [`DEFAULT_PAGE_SIZE`]; fetching stops when
+/// `count` items arrived or a page comes back empty.
+async fn fetch_all_pages(client: &Client, api: &str, params: Params) -> cloudstack_rs::Result<Value> {
+    let page_size = match params.get("pagesize") {
+        Some(ParamValue::Value(v)) => v.trim().parse().unwrap_or(DEFAULT_PAGE_SIZE),
+        _ => DEFAULT_PAGE_SIZE,
+    };
+    let mut key = None;
+    let mut items = Vec::new();
+    for page in 1u32.. {
+        let response = client
+            .request(api)
+            .params(params.clone())
+            .param("page", page)
+            .param("pagesize", page_size)
+            .send()
+            .await?;
+        let total = response.count();
+        if key.is_none() {
+            key = response.items_key().map(str::to_owned);
+        }
+        let got = response.into_items();
+        tracing::debug!(page, items = got.len(), ?total, "fetched page");
+        let done = got.is_empty()
+            || match total {
+                Some(total) => (items.len() + got.len()) as u64 >= total,
+                // Without a count, a short page is the last one.
+                None => got.len() < page_size as usize,
+            };
+        items.extend(got);
+        if done {
+            break;
+        }
+    }
+    let mut response = serde_json::Map::new();
+    if let Some(key) = key {
+        response.insert("count".into(), items.len().into());
+        response.insert(key, items.into());
+    }
+    Ok(Value::Object(response))
 }
 
 /// Command-line arguments without `-p`, `-u`, `-k`, `-s` and `-o` (in any of their spellings)

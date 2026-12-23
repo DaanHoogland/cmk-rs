@@ -152,7 +152,9 @@ fn list_apis() -> Value {
         {"name": "listZones", "isasync": false, "description": "Lists zones", "related": "",
          "params": [
             {"name": "id", "type": "uuid", "required": false, "description": "the ID of the zone"},
-            {"name": "available", "type": "boolean", "required": false, "description": "available only"}
+            {"name": "available", "type": "boolean", "required": false, "description": "available only"},
+            {"name": "page", "type": "integer", "required": false, "description": "page"},
+            {"name": "pagesize", "type": "integer", "required": false, "description": "page size"}
          ],
          "response": [{"name": "id", "description": "zone id"}, {"name": "name", "description": "zone name"}]},
         {"name": "deployVirtualMachine", "isasync": true, "description": "Creates and deploys a VM",
@@ -471,6 +473,202 @@ async fn shell_drops_command_line_keys_on_profile_switch() {
         &["CLIKEY", "OTHERKEY"]
     };
     assert_eq!(env.api_keys().await, expected);
+}
+
+impl Env {
+    /// Adds profile `stale`: API keys the server rejects, plus a username and password that
+    /// work, and the given signature algorithm. Signed requests with its keys get a 401.
+    async fn add_stale_profile(&self, algorithm: &str) {
+        let config = self.home.path().join(".cmk/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[stale]\nurl = {}/client/api\nusername = admin\npassword = password\ndomain = /\n\
+             apikey = STALEKEY\nsecretkey = STALESECRET\nsignaturealgorithm = {algorithm}\n",
+            self.server.uri()
+        ));
+        std::fs::write(&config, text).unwrap();
+        Mock::given(method("POST"))
+            .and(body_string_contains("apiKey=STALEKEY"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({"errorresponse": {
+                "errorcode": 401, "cserrorcode": 9999,
+                "errortext": "unable to verify user credentials and/or request signature"}})))
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+        self.on(
+            "login",
+            json!({"loginresponse": {"sessionkey": "SESSION", "username": "admin"}}),
+        )
+        .await;
+    }
+
+    /// Each request so far as `command/auth`, auth being `key`, `session` or `none`.
+    async fn calls(&self) -> Vec<String> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let body = String::from_utf8_lossy(&r.body).into_owned();
+                let field = |name: &str| {
+                    body.split('&')
+                        .find_map(|kv| kv.strip_prefix(&format!("{name}=")).map(str::to_owned))
+                };
+                let auth = if field("apiKey").is_some() {
+                    "key"
+                } else if field("sessionkey").is_some() {
+                    "session"
+                } else {
+                    "none"
+                };
+                format!("{}/{auth}", field("command").unwrap_or_default())
+            })
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_profile_keys_fall_back_to_login() {
+    let env = Env::new().await;
+    env.add_stale_profile("auto").await;
+    env.on("listApis", list_apis()).await;
+    env.on("listZones", zones()).await;
+    // The first sync probes both algorithms, then logs in; the session keeps logging in instead
+    // of trying the keys again (sync builds a new client for the new catalog, so a new login).
+    let out = env
+        .shell(&["-p", "stale"], "sync\nlist zones\nlist zones\nexit\n")
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Discovered 3 APIs"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Zone A"), "{}", stdout(&out));
+    assert_eq!(
+        env.calls().await,
+        [
+            "listApis/key",
+            "listApis/key",
+            "login/none",
+            "listApis/session",
+            "login/none",
+            "listZones/session",
+            "listZones/session"
+        ]
+    );
+    // Nothing about the profile is changed by the fallback.
+    let config = std::fs::read_to_string(env.home.path().join(".cmk/config")).unwrap();
+    assert!(config.contains("apikey = STALEKEY"), "{config}");
+    assert!(config.contains("signaturealgorithm = auto"), "{config}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_keys_with_explicit_algorithm_fall_back_to_login() {
+    let env = Env::new().await;
+    env.write_cache();
+    std::fs::copy(env.cache(), env.home.path().join(".cmk/profiles/stale.cache")).unwrap();
+    env.add_stale_profile("HmacSHA1").await;
+    env.on("listZones", zones()).await;
+    let out = env.cmk(&["-p", "stale", "list", "zones"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.calls().await, ["listZones/key", "login/none", "listZones/session"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_command_line_keys_never_fall_back_to_login() {
+    let env = Env::new().await;
+    env.write_cache();
+    std::fs::copy(env.cache(), env.home.path().join(".cmk/profiles/stale.cache")).unwrap();
+    env.add_stale_profile("auto").await;
+    env.on("listZones", zones()).await;
+    let out = env
+        .cmk(&["-p", "stale", "-k", "STALEKEY", "-s", "STALESECRET", "list", "zones"])
+        .await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unable to verify user credentials"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.calls().await, ["listZones/key", "listZones/key"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_errors_while_detecting_the_algorithm_are_reported() {
+    let env = Env::new().await;
+    let config = env.home.path().join(".cmk/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("HmacSHA1", "auto")).unwrap();
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"errorresponse": {
+            "errorcode": 530, "cserrorcode": 9999, "errortext": "internal server error"}})))
+        .mount(&env.server)
+        .await;
+    let out = env.cmk(&["sync"]).await;
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("internal server error"), "{}", stderr(&out));
+    assert_eq!(env.calls().await, ["listApis/key"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_fetches_every_page() {
+    let env = Env::new().await;
+    env.write_cache();
+    let page = |n: u32, zones: Value| {
+        Mock::given(method("POST"))
+            .and(body_string_contains("command=listZones&"))
+            .and(body_string_contains(format!("page={n}&pagesize=2&")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"listzonesresponse": {"count": 3, "zone": zones}})),
+            )
+    };
+    page(1, json!([{"id": "z1", "name": "A"}, {"id": "z2", "name": "B"}]))
+        .mount(&env.server)
+        .await;
+    page(2, json!([{"id": "z3", "name": "C"}])).mount(&env.server).await;
+
+    let out = env
+        .cmk(&["-o", "csv", "list", "zones", "page=all", "pagesize=2", "filter=id"])
+        .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "id\nz1\nz2\nz3\n");
+    assert_eq!(env.requests_for("listZones").await, 2);
+
+    let out = env.cmk(&["list", "zones", "page=all", "pagesize=2"]).await;
+    let response: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(response["count"], 3);
+    assert_eq!(response["zone"][2]["id"], "z3");
+
+    // Only APIs that page can.
+    let out = env.cmk(&["queryAsyncJobResult", "jobid=j1", "page=all"]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("queryAsyncJobResult has no page parameter"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_with_no_results_prints_nothing() {
+    let env = Env::new().await;
+    env.write_cache();
+    env.on("listZones", json!({"listzonesresponse": {}})).await;
+    let out = env.cmk(&["list", "zones", "page=all"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(env.requests_for("listZones").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_all_falls_back_to_login_like_any_call() {
+    let env = Env::new().await;
+    env.write_cache();
+    std::fs::copy(env.cache(), env.home.path().join(".cmk/profiles/stale.cache")).unwrap();
+    env.add_stale_profile("HmacSHA1").await;
+    env.on("listZones", zones()).await;
+    let out = env.cmk(&["-p", "stale", "list", "zones", "page=all"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Zone B"), "{}", stdout(&out));
+    assert_eq!(env.calls().await, ["listZones/key", "login/none", "listZones/session"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
